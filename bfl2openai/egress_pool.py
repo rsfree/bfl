@@ -52,6 +52,20 @@ DEFAULT_429_COOLDOWN_S = int(os.environ.get("BFL2OPENAI_POOL_429_COOLDOWN", "600
 DAILY_HINT_COOLDOWN_S = int(
     os.environ.get("BFL2OPENAI_POOL_DAILY_COOLDOWN", "300"))
 
+#: 「当日额度耗尽」判死后的封禁时长（秒）。**不再锁到换日。**
+#:
+#: 为什么必须给时限（2026-11-29 实测）：上游那句 "today's 30 free generations"
+#: 的计数窗口和我们按 UTC 自然日算的账**不是同一个窗口** —— 上游的消耗会滚动
+#: 出窗，我们的 `used=quota` 却一直锁到 08:00。抽样 4 个 `booked=1, used=30`
+#: 的槽位，**4/4 全部还能正常出图**（22.8–38.6s，336–562 KB）。
+#: 当天 588 个 IP 里有 178 个（30%）处于这种假死状态，等于每天凭空丢掉
+#: 5,300 张可用额度，还让剩下的 IP 承担全部压力、更快撞墙。
+#:
+#: 取 1800（30 分钟）：足够让真·耗尽的 IP 躲过一波高频撞击，又能在半小时内
+#: 自动回到轮转。解封后若再撞日额度文案会重新判死（冷却翻倍由 note_throttled
+#: 负责），所以误判的代价只是每 30 分钟一次试探。
+BOOKED_TTL_S = int(os.environ.get("BFL2OPENAI_POOL_BOOKED_TTL", "1800"))
+
 #: rebind 超时（槽位级故障）的冷却。
 #:
 #: 为什么必须有：`fail` 此前只累加，而 `available()` 与 `acquire_many()`
@@ -668,12 +682,20 @@ def _to_slot(n: int, d: dict[str, str], default_quota: int) -> Slot:
     # 每个请求都产生一次写。
     fresh = d.get("day") == _today()
     used = int(d.get("used", 0) or 0) if fresh else 0
-    # 缺 n_ok（历史扫描洗掉，见 2026-11-22 的 scan keep 修复）时**不得**
-    # 用 used 回填：置账槽位的 used 被强制设成 quota，回填会把「一张没出」
-    # 读成「出了 30 张」—— 这正是面板 real_ok_today 虚高 7.6 倍的成因
-    # （账本 sum(n_ok)=1755，面板却显示 13346）。宁可保守记为 0。
     raw_ok = d.get("n_ok")
     n_ok = 0 if raw_ok in (None, "") else int(raw_ok or 0)
+    # 「当日额度耗尽」必须带时限：上游的计数窗口不是我们的 UTC 自然日
+    # （见 BOOKED_TTL_S 注释）。老数据没有 booked_until 字段 ⇒ 读到 0
+    # ⇒ 立刻解封，正好一次性清掉历史上积压的假死槽位。
+    now = time.time()
+    booked_raw = d.get("booked") == "1"
+    booked = (booked_raw and fresh
+              and float(d.get("booked_until", 0) or 0) > now)
+    if booked_raw and fresh and not booked:
+        # 封禁到期：判死时把 used 强制设成了 quota，不还原的话
+        # `available()` 里的 `used < cap` 恒假 —— 解封等于没解。
+        # 用 n_ok（真实出图数）还原，不用 quota-1 之类的猜测值。
+        used = n_ok
     return Slot(
         slot=n, ip=d.get("ip", ""), state=d.get("state", STATE_ERROR),
         used=used,
@@ -688,7 +710,11 @@ def _to_slot(n: int, d: dict[str, str], default_quota: int) -> Slot:
         prefix=d.get("prefix", ""),
         first_seen=float(d.get("seen_at", 0) or 0),
         n_ok=n_ok if fresh else 0,
-        booked=(d.get("booked") == "1") if fresh else False,
+        # 「当日额度耗尽」必须带时限：上游的计数窗口不是我们的 UTC 自然日
+        # （见 BOOKED_TTL_S 注释）。老数据没有 booked_until 字段 ⇒ 读到 0
+        # ⇒ 立刻解封，正好一次性清掉历史上积压的假死槽位。
+        booked=(d.get("booked") == "1" and fresh
+                and float(d.get("booked_until", 0) or 0) > time.time()),
     )
 
 
@@ -883,7 +909,7 @@ async def note_success(slot: int) -> int:
                                # 的历史，否则明天之前的一次误判会连累后面的判定
                                "n429d": 0,
                                # 真的出图了：之前的置账标记作废
-                               "booked": 0,
+                               "booked": 0, "booked_until": 0,
                                # 失败退避清零：能出图就证明链路和页面都是好的，
                                # 留着 fail 会让它下次偶发失败直接跳到长冷却。
                                # 注意只清计数、**不清 cool_until**：并发下「刚撞墙、
@@ -970,6 +996,8 @@ async def note_429(slot: int, *, daily_hint: bool = False,
             "used": quota,
             # 标记这是规则置账（真实成功数在 n_ok 里，通常远小于 quota）
             "booked": 1,
+            # 封禁到期即自动回到轮转，不锁到换日（见 BOOKED_TTL_S）
+            "booked_until": int(time.time() + BOOKED_TTL_S),
         })
         return "exhausted"
     # 日额度文案但只命中一两次：先冷却，别把可能只是被短窗口限流的 IP 判死。

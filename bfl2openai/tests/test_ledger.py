@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import os
 import socket
+import time
 
 import pytest
 
@@ -28,7 +29,10 @@ def _env(monkeypatch):
 
 def _seed(slot: int, **kw):
     base = {"day": ep._today(), "ip": f"10.0.0.{slot}", "state": ep.STATE_PRIMARY,
-            "used": 0, "quota": 30, "n_ok": 0, "booked": 0}
+            "used": 0, "quota": 30, "n_ok": 0, "booked": 0,
+            # 2026-11-29：booked 改为带时限。种子数据要落在有效期内，
+            # 否则读侧会按「封禁到期」还原 used（那正是我们要的行为）。
+            "booked_until": 0}
     base.update(kw)
     return ep._b().hset(ep._slot_key(slot), mapping=base)
 
@@ -91,7 +95,8 @@ def test_first_daily_429_only_cools():
 
 def test_snapshot_exposes_real_and_booked():
     async def go():
-        await _seed(1, used=30, n_ok=12, booked=1)
+        await _seed(1, used=30, n_ok=12, booked=1,
+                    booked_until=int(time.time()) + 600)
         await _seed(2, used=4, n_ok=4, booked=0)
         return await ep.snapshot()
 
@@ -104,7 +109,8 @@ def test_snapshot_exposes_real_and_booked():
 
 def test_reset_day_clears_ledger():
     async def go():
-        await _seed(1, used=30, n_ok=7, booked=1)
+        await _seed(1, used=30, n_ok=7, booked=1,
+                    booked_until=int(time.time()) + 600)
         await ep.reset_day()
         return await ep.get_slot(1)
 
@@ -186,3 +192,34 @@ def test_new_record_with_zero_n_ok_is_not_backfilled():
         return await ep.get_slot(4)
 
     assert asyncio.run(go()).n_ok == 0
+
+
+def test_booked_expires_and_restores_used():
+    """封禁到期必须自动解封，且 used 要还原成真实成功数。
+
+    2026-11-29：上游的额度计数窗口不是我们的 UTC 自然日，锁到换日会把
+    实际还能出图的 IP 关一整天（实测被判死的槽 4/4 仍能正常出图，
+    当天 178/588 个槽处于这种假死状态）。
+    """
+    async def go():
+        await _seed(1, used=30, n_ok=9, booked=1,
+                    booked_until=int(time.time()) - 1)   # 已过期
+        return await ep.get_slot(1)
+
+    s = asyncio.run(go())
+    assert s.booked is False, "过期后不得再算判死"
+    assert s.used == 9, "used 必须还原成 n_ok，否则 available() 恒假"
+    assert s.available(), "解封后必须能重新参与调度"
+
+
+def test_booked_active_still_blocks():
+    """未到期时行为不变：仍然判死、used 仍是 quota。"""
+    async def go():
+        await _seed(2, used=30, n_ok=9, booked=1,
+                    booked_until=int(time.time()) + 600)
+        return await ep.get_slot(2)
+
+    s = asyncio.run(go())
+    assert s.booked is True
+    assert s.used == 30
+    assert not s.available()
