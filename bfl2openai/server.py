@@ -855,6 +855,22 @@ def _daily_quota_error(daily_hits: int) -> browser_egress_client.BrowserEgressEr
         429, retry_after=_seconds_until_reset())
 
 
+async def _give_up_daily(daily_hits: int, *, confirmed: bool = True) -> None:
+    """确认枯竭后统一收手：先打全局挡板，再抛带换日 Retry-After 的 429。
+
+    挡板的意义是把「已经验证过的事实」共享给同批并发请求 —— 否则每个
+    在途请求都要自己重跑 6 次换槽（约 150s）才得出同一个结论。
+
+    `confirmed=False` 用于「候选池本来就小于阈值」的边角情形（单测里只有
+    两个槽，撞 2 个就已无槽可换）：此时虽然要收手，但不足以断定整池枯竭，
+    不能打挡板 —— 否则会抢在 `note_429` 的三次确认之前，把后续请求全挡掉，
+    反而让槽位永远拿不到「已耗尽」的记账。
+    """
+    if confirmed:
+        await egress_pool.mark_exhausted()
+    raise _daily_quota_error(daily_hits)
+
+
 async def _browser_generate(*, deadline: float | None = None, **kwargs) -> bytes:
     """经侧车生成，并**把成败记到出口 IP 头上**。
 
@@ -886,6 +902,15 @@ async def _browser_generate(*, deadline: float | None = None, **kwargs) -> bytes
     if not use_pool:
         return await browser_egress_client.generate(deadline=deadline, **kwargs)
 
+    # 整池枯竭挡板：同批请求里已经有一个用 6 次换槽证明了「抽到的都在日额度
+    # 上」，后来的没必要各自再付 ~150s。窗口内只放极少量请求去试探恢复。
+    if await egress_pool.exhausted_left() > 0:
+        if not await egress_pool.take_probe_token():
+            await metrics.bump("exhausted_fastfail")
+            raise browser_egress_client.BrowserEgressError(
+                "pool exhausted (cached verdict, probing)",
+                429, retry_after=egress_pool.EXHAUST_WINDOW_S)
+
     tried: set[int] = set()
     last: browser_egress_client.BrowserEgressError | None = None
     transient_left = _TRANSIENT_ATTEMPTS
@@ -908,7 +933,8 @@ async def _browser_generate(*, deadline: float | None = None, **kwargs) -> bytes
                 log.warning("no proven slot left after %d daily hits "
                             "(tried=%d inflight=%d)",
                             daily_hits, len(tried), len(_INFLIGHT))
-                raise _daily_quota_error(daily_hits)
+                await _give_up_daily(
+                    daily_hits, confirmed=daily_hits >= _DAILY_HITS_LIMIT)
             # 全部槽位额度耗尽/冷却中：429 比 502 更接近真相。
             # 带上 tried/inflight，才能区分"池子真的空了"与"并发把候选抢光了"
             # ——这两者在旧日志里长得一模一样。
@@ -943,7 +969,7 @@ async def _browser_generate(*, deadline: float | None = None, **kwargs) -> bytes
                             log.warning(
                                 "daily quota exhausted on %d ips, scavenge "
                                 "exhausted (tried=%d)", daily_hits, len(tried))
-                            raise _daily_quota_error(daily_hits) from exc
+                            await _give_up_daily(daily_hits)
                     elif daily_hits >= _DAILY_HITS_LIMIT:
                         # 连撞 N 个日额度后先别整池判死：池里可能还有
                         # 「当天出过图、本地仍有余额」的少数槽位（2026-11-27
@@ -966,7 +992,7 @@ async def _browser_generate(*, deadline: float | None = None, **kwargs) -> bytes
                             log.warning(
                                 "daily quota exhausted on %d ips, giving up "
                                 "early (tried=%d)", daily_hits, len(tried))
-                            raise _daily_quota_error(daily_hits) from exc
+                            await _give_up_daily(daily_hits)
                 last = exc
                 continue
             if exc.status == 403:
@@ -1008,6 +1034,8 @@ async def _browser_generate(*, deadline: float | None = None, **kwargs) -> bytes
             _release(slot.slot)
             await egress_pool.drop_lease(slot.slot)
         await egress_pool.note_success(slot.slot)
+        # 出图即解除整池枯竭挡板：池子里还有活口，不能再挡后面的请求。
+        await egress_pool.clear_exhausted()
         if transient_failed:
             await metrics.bump("retry_ok")
         await metrics.bump("gen_ok")
@@ -1021,7 +1049,8 @@ async def _browser_generate(*, deadline: float | None = None, **kwargs) -> bytes
     if daily_hits:
         # 循环正常走完（抢救尝试被非日额度错误消耗）：仍按「日额度枯竭」
         # 上行，确保带换日 Retry-After，而不是裸 429 让客户端 60s 后重试。
-        raise _daily_quota_error(daily_hits)
+        await _give_up_daily(
+            daily_hits, confirmed=daily_hits >= _DAILY_HITS_LIMIT)
     log.warning("gave up after %d slots, last=%s", len(tried),
                 getattr(last, "status", None))
     raise last or browser_egress_client.BrowserEgressError(

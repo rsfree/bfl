@@ -800,6 +800,70 @@ async def acquire(*, exclude: Iterable[int] = ()) -> Slot | None:
     return got[0] if got else None
 
 
+# --------------------------------------------------------------- 整池枯竭断路
+#
+# 为什么需要这一层：确认「今天真的没额度了」要连撞 3 个日额度 + 3 次抢救，
+# 每次换槽都要重跑一次 `pg.goto`（实测 15–25s），合计约 150s。不做全局标记
+# 的话，**每一个**后来的请求都要各自付这 150s —— 2026-11-29 实测 429 的
+# p50 是 204s，32 页产能被完全吃掉，客户看到的就是「一直报错」。
+#
+# 做法：确认枯竭后往 meta 打一个短窗口标记，窗口内其余请求直接 429；
+# 窗口内仍按 PROBE_GAP_S 放行单个请求去试探，一旦出图立刻清除标记。
+
+#: 确认枯竭后的挡板时长（秒）。取 120：足够挡住一波并发，又不会在池子刚
+#: 恢复时长时间误挡。真·日额度耗尽时会每 2 分钟重打一次，代价是每 120s
+#: 一个探测请求（约 150s 页面时间），相对 32 页产能可以忽略。
+EXHAUST_WINDOW_S = 120
+#: 挡板期内放行探测的最小间隔（秒），避免窗口到期瞬间 32 个并发一起涌入。
+PROBE_GAP_S = 60
+
+
+async def mark_exhausted(seconds: int | None = None) -> None:
+    """记一次「整池疑似枯竭」。记账失败不能影响 429 上行，故整段吞异常。"""
+    until = int(time.time() + (EXHAUST_WINDOW_S if seconds is None else seconds))
+    try:
+        await _b().hset(_meta_key(), mapping={"exhausted_until": str(until)})
+    except Exception:  # noqa: BLE001 - 状态外置失败只是退化成旧行为
+        pass
+
+
+async def exhausted_left() -> float:
+    """剩余挡板秒数；0 = 不在枯竭态（读不到也一律按不在处理）。"""
+    try:
+        st = await _b().hgetall(_meta_key()) or {}
+        until = float(st.get("exhausted_until", 0) or 0)
+    except Exception:  # noqa: BLE001
+        return 0.0
+    return max(0.0, until - time.time())
+
+
+async def take_probe_token() -> bool:
+    """挡板期内的探测闸：每 PROBE_GAP_S 只放一个请求去验证池子是否恢复。
+
+    并发下多个 worker 可能同时读到旧的 probe_next_at（hgetall + hset 非原子），
+    最多放宽到 worker 数（6）个请求 —— 相比把整池锁死，这个误差可接受。
+    """
+    now = time.time()
+    try:
+        b = _b()
+        st = await b.hgetall(_meta_key()) or {}
+        if now < float(st.get("probe_next_at", 0) or 0):
+            return False
+        await b.hset(_meta_key(),
+                     mapping={"probe_next_at": str(int(now + PROBE_GAP_S))})
+        return True
+    except Exception:  # noqa: BLE001 - 读不到就放行：宁可慢，不可误挡
+        return True
+
+
+async def clear_exhausted() -> None:
+    """出图即解除挡板 —— 池子里还有活口，不能再挡后面的请求。"""
+    try:
+        await _b().hset(_meta_key(), mapping={"exhausted_until": "0"})
+    except Exception:  # noqa: BLE001
+        pass
+
+
 async def note_success(slot: int) -> int:
     """一次成功生成：该 IP 用掉 1 次额度，并刷新 last_used（驱动轮询）。"""
     b = _b()
