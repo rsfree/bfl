@@ -398,7 +398,18 @@ def wrap_browser_egress_error(
     if exc.status == 451:
         return openai_error(451, _SAFE_ERRORS["content_policy_violation"],
                             "content_policy_violation")
-    if "413" in str(exc) or "Request Entity Too Large" in str(exc):
+    if exc.status == 422:
+        # 上游 body 校验失败（实测唯一成因：`images` 某项短边 <256px，
+        # `Images[N] dimensions must be at least 256x256 pixels`，官方 openapi
+        # 未记录）。这是客户端可修的输入问题：重试无用，502 只会让客户端
+        # 无限重试并把监控算成"网关故障"（2026-12-01 生产实测）。
+        return openai_error(
+            400,
+            "upstream rejected the input images: each image must be at least "
+            "256x256 pixels",
+            "invalid_request_error")
+    if exc.status == 413 or "413" in str(exc) \
+            or "Request Entity Too Large" in str(exc):
         # 上游 body 上限：重试无用，必须让调用方缩图（此前笼统报 502，
         # 客户端会当成服务故障无限重试）。
         return openai_error(413, "payload too large for upstream; "

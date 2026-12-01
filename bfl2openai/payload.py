@@ -1,15 +1,26 @@
-"""转发前图片规范化：把超过上游 body 预算的参考图自动降采样。
+"""转发前图片规范化：压进上游 body 预算，同时把短边抬到上游硬地板。
 
-上游 flux-tools 是 Vercel serverless，请求体上限 ≈4.5MB（实测 2026-10-14：
-4MB multipart 可过，5MB 起 413 FUNCTION_PAYLOAD_TOO_LARGE）。客户端传来的
-大图（相机原图、4k 截图）在自家 nginx 放行后全数撞死在这道墙外——编辑
-并不需要原始分辨率，模型侧反正会重采样，降采样把"必然 413"变成"拿到图"。
+两条上游墙，方向相反：
 
-策略（迭代降档，首个 ≤budget 的即返回）：
-  1. 原图已 ≤budget：原样（零重编码开销）
-  2. PIL 重编码 PNG，长边 2048 → 1536 → 1024 → 768
-  3. 仍超：JPEG q=85 同梯度（编辑参考图对压缩不敏感）
-  4. PIL 不可用或图片无法解码：原样透传（transparent degrade，让上游错误说话）
+1. **体积上限** —— flux-tools 是 Vercel serverless，请求体上限 ≈4.5MB（实测
+   2026-10-14：4MB multipart 可过，5MB 起 413 FUNCTION_PAYLOAD_TOO_LARGE）。
+   客户端传来大图（相机原图、4k 截图）在自家 nginx 放行后全数撞死；编辑不需要
+   原始分辨率，模型侧反正会重采样，降采样把"必然 413"变成"拿到图"。
+2. **尺寸下限** —— 上游对 `images` 每一项校验 ≥256×256，短边不足直接 422
+   `Images[N] dimensions must be at least 256x256 pixels`（实测 2026-10-09，
+   校验在配费之前，不消耗额度）。官方 openapi 未写这条；客户端传图标、横幅、
+   长条图（64×64、2000×120 这类）必然踩中。2026-12-01 生产上就是这么挂的。
+
+**短边地板优先于长边上限**：长边超出降档梯子只是体积风险（还能再走 JPEG），
+短边 <256 是确定性的整单失败。所以顺序固定为「先落地板，再谈预算」。
+
+策略：
+  1. 短边 ≥256 且 ≤budget：原样（零重编码，只读文件头取尺寸）
+  2. 短边 <256：等比放大到短边 256（极端长宽比改居中补透明边，见
+     `_FLOOR_MAX_LONG_EDGE`，避免 256×768000 = 196MP 打爆 worker）
+  3. 超 budget：PIL 重编码 PNG，长边 2048 → 1536 → 1024 → 768（只降不升）
+  4. 仍超：JPEG q=85/75 同梯度（编辑参考图对压缩不敏感）
+  5. PIL 不可用或图片无法解码：原样透传（transparent degrade，让上游错误说话）
 """
 
 from __future__ import annotations
@@ -23,35 +34,116 @@ log = logging.getLogger("bfl2openai.payload")
 UPSTREAM_BODY_BUDGET = 4_000_000
 _LONG_EDGE_LADDER = (2048, 1536, 1024, 768)
 
+#: 上游 `images` 每一项的短边地板（实测 2026-10-09，openapi 未记录）。
+UPSTREAM_MIN_SIDE = 256
+
+#: 地板放大的长边上限。超过它说明是极端长条（如 20×60000）：此时放大到
+#: 短边 256 会得到 196MP（内存 ≈590MB），改「原分辨率居中补边」，代价只是
+#: 画面两侧多出透明带，内容本身不缩放、不裁剪。
+_FLOOR_MAX_LONG_EDGE = 16384
+
+
+def _size_of(data: bytes) -> tuple[int, int] | None:
+    """只读文件头拿尺寸；Pillow 缺失或不可解码返回 None。
+
+    `Image.open` 懒加载：返回对象不解码像素，`.size` 只解析头部
+    （PNG 的 IHDR / JPEG 的 SOF），快路径代价在亚毫秒级。
+    """
+    try:
+        from PIL import Image
+    except ImportError:
+        return None
+    try:
+        with Image.open(io.BytesIO(data)) as im:
+            return im.size
+    except Exception:  # noqa: BLE001 - 坏图交给 decode 阶段统一兜
+        return None
+
+
+def _keep_alpha(im):
+    """保留 alpha 的调色板/灰度直接可用；其余（CMYK、16bit…）退 RGB。"""
+    if im.mode in ("RGB", "RGBA", "L", "LA"):
+        return im
+    if im.mode == "P" and "transparency" in im.info:
+        return im.convert("RGBA")
+    return im.convert("RGB")
+
+
+def _apply_floor(im):
+    """短边补到 UPSTREAM_MIN_SIDE：常规图等比放大，极端长条居中补透明边。"""
+    if min(im.size) >= UPSTREAM_MIN_SIDE:
+        return im
+    from PIL import Image
+
+    longest, shortest = max(im.size), min(im.size)
+    scale = UPSTREAM_MIN_SIDE / shortest
+    if longest * scale <= _FLOOR_MAX_LONG_EDGE:
+        return im.resize((max(UPSTREAM_MIN_SIDE, round(im.width * scale)),
+                          max(UPSTREAM_MIN_SIDE, round(im.height * scale))),
+                         Image.LANCZOS)
+    if longest > _FLOOR_MAX_LONG_EDGE:
+        shrink = _FLOOR_MAX_LONG_EDGE / longest
+        im = im.resize((max(1, round(im.width * shrink)),
+                        max(1, round(im.height * shrink))), Image.LANCZOS)
+    canvas = Image.new("RGBA",
+                       (max(im.width, UPSTREAM_MIN_SIDE),
+                        max(im.height, UPSTREAM_MIN_SIDE)), (0, 0, 0, 0))
+    canvas.paste(im.convert("RGBA"),
+                 ((canvas.width - im.width) // 2,
+                  (canvas.height - im.height) // 2))
+    return canvas
+
+
+def _fit_within(size: tuple[int, int], long_edge_cap: int) -> tuple[int, int] | None:
+    """只降不升地压到长边 ≤ cap；会破坏短边地板时返回 None（该档不可用）。"""
+    longest = max(size)
+    if longest <= long_edge_cap:
+        return None
+    scale = long_edge_cap / longest
+    target = (max(1, round(size[0] * scale)), max(1, round(size[1] * scale)))
+    if min(target) < UPSTREAM_MIN_SIDE:
+        return None
+    return target
+
 
 def normalize_image(data: bytes,
                     budget: int = UPSTREAM_BODY_BUDGET) -> tuple[bytes, str]:
     """返回 (image_bytes, content_type)。降不下来的极端情况原样透传。"""
-    if len(data) <= budget:
+    size = _size_of(data)
+    if (size is not None and len(data) <= budget
+            and min(size) >= UPSTREAM_MIN_SIDE):
+        return data, "image/png"
+    if size is None:
+        # Pillow 不可用 / 坏图：没有尺寸就无法满足地板，只能原样透传
+        log.warning("image %.1fMB has no readable size (undecodable or "
+                    "Pillow missing); forwarding as-is", len(data) / 1e6)
         return data, "image/png"
     try:
         from PIL import Image
-    except ImportError:
-        log.warning("image %.1fMB over budget but Pillow unavailable; "
-                    "forwarding as-is", len(data) / 1e6)
-        return data, "image/png"
-    try:
         im = Image.open(io.BytesIO(data))
         im.load()
     except Exception:
-        log.warning("image %.1fMB over budget and undecodable; "
-                    "forwarding as-is", len(data) / 1e6)
+        log.warning("image %.1fMB reported %dx%d but undecodable; "
+                    "forwarding as-is", len(data) / 1e6, *size)
         return data, "image/png"
-    if im.mode not in ("RGB", "L"):
-        im = im.convert("RGB")
+    if len(data) <= budget and min(im.size) >= UPSTREAM_MIN_SIDE:
+        return data, "image/png"        # 头部与解码一致：仍可零重编码
+    popped = _keep_alpha(im)
+    floored = _apply_floor(popped)
+    if floored.size != popped.size:
+        log.warning("input image %dx%d below upstream floor; normalized to "
+                    "%dx%d", im.width, im.height, *floored.size)
+    resized = floored
+    # 候选：先试地板尺寸本身（小图放大后往往直接合法），再逐级降档；
+    # `_fit_within` 只降不升，且会破坏地板时返回 None（该档不可用）。
+    candidates = [floored.size]
     for long_edge in _LONG_EDGE_LADDER:
-        scale = min(1.0, long_edge / max(im.size))
-        if scale < 1.0:
-            resized = im.resize((max(1, round(im.size[0] * scale)),
-                                 max(1, round(im.size[1] * scale))),
-                                Image.LANCZOS)
-        else:
-            resized = im
+        target = _fit_within(floored.size, long_edge)
+        if target is not None and target != candidates[-1]:
+            candidates.append(target)
+    for target in candidates:
+        resized = floored if target == floored.size \
+            else floored.resize(target, Image.LANCZOS)
         buf = io.BytesIO()
         resized.save(buf, "PNG", optimize=True)
         out = buf.getvalue()
@@ -59,13 +151,14 @@ def normalize_image(data: bytes,
             log.info("normalized %.1fMB -> PNG %dx%d (%.2fMB)",
                      len(data) / 1e6, *resized.size, len(out) / 1e6)
             return out, "image/png"
+    flat = resized.convert("RGB") if resized.mode not in ("RGB", "L") else resized
     for quality in (85, 75):
         buf = io.BytesIO()
-        resized.save(buf, "JPEG", quality=quality)
+        flat.save(buf, "JPEG", quality=quality)
         out = buf.getvalue()
         if len(out) <= budget:
             log.info("normalized %.1fMB -> JPEG q%d %dx%d (%.2fMB)",
-                     len(data) / 1e6, quality, *resized.size, len(out) / 1e6)
+                     len(data) / 1e6, quality, *flat.size, len(out) / 1e6)
             return out, "image/jpeg"
     return out, "image/jpeg"   # 最后一级也超：交由上游裁决
 
@@ -97,7 +190,7 @@ def fit_body_budget(main: bytes, refs: list[bytes]) -> tuple[bytes, list[bytes]]
 
     背景（2026-10-26）：浏览器出口路径当初直接转发原始字节，绕过了这里的
     规范化 —— 11.5MB 的图本可压到 2.76MB，实际吃上游 413。凡是要发到上游
-    的字节，都必须先过这一关。
+    的字节，都必须先过这一关。短边地板同样在这一关落地（2026-12-01）。
 
     分配与 normalize_image_joint 一致：主图 60%，参考图均分剩余 25% 余量里
     的部分；无主图时整份预算给参考图（composition 降级语义）。

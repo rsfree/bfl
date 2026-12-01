@@ -359,24 +359,35 @@ curl -s -X POST http://127.0.0.1:8977/v1/images/edits \
   -F "response_format=b64_json"
 ```
 
-## 上传体积预算（2026-10-26）
+## 上传体积预算与短边地板（2026-10-26 / 2026-12-01）
 
 两条提交路径（curl_cffi 直连 / 浏览器出口 sidecar）现在共用同一套预算
 （`payload.fit_body_budget`）：主图 60%、参考图均分剩余，各图独立降档
 （PNG 2048→1536→1024→768，再 JPEG q85/q75），总量压进 4MB。
+
+同一关还兜住**短边地板**：上游对 `images` 每一项要求 ≥256×256，短边不足
+直接 422 `Images[N] dimensions must be at least 256x256 pixels`（openapi 未记录）。
+短边不足的图会被**等比放大**到 256（不裁剪、不改内容），降档梯子也不得把短边
+压到 256 以下——地板优先于长边上限。典型踩坑：64×64 图标、2000×120 横幅。
 
 > 历史回归：`BROWSER_PRIMARY=1` 上线时 sidecar 路径直接转发原始字节，
 > 绕过规范化——11.5MB 的图本可压到 2.76MB 正常出图，实际吃上游
 > `413 Request Entity Too Large`，还被包成 502。现已在 `server.run_job`
 > 与 `native._bridge_run` 两处补齐，413 也单独映射成 `413 +
 > invalid_request_error`（提示缩图），不再伪装成服务故障。
+>
+> 2026-12-01：上游 422（`Images[2] dimensions must be at least 256x256 pixels`）
+> 曾被 sidecar 折成 502，对外只剩 "upstream temporarily unavailable"，客户端
+> 于是无限重试。现 sidecar 对 413/422 原样上行，适配层映射 `400 +
+> invalid_request_error`（文案点明 256×256 下限）。
 
 ## 已知边界
 
 - **频控/免费额度（2026-10-09 实测）**：匿名无登录，顺序 40 连发 + 瞬时 10 并发全部 200，
   当天累计 54+ 次成功提交**未触发任何限流或额度错误**，响应也无 x-ratelimit-* 头。
   即：**可观测区间内没有"每天免费 N 张"的硬上限**。唯一限制是校验型的——
-  输入图 <256×256 会被 422 拒绝（不消耗额度）。站点有登录 credits 体系但匿名链路未接，
+  输入图 <256×256 会被 422 拒绝（不消耗额度）；适配器已在
+  `payload.normalize_image` 把短边等比补到 256，正常链路不会再撞这条。站点有登录 credits 体系但匿名链路未接，
   BFL 随时可能收紧，请勿高并发滥用；复测脚本 `tests/probe_ratelimit.py`。
   **2026-10-26 修订**：已观测到 `429 You've used today's 30 free generations`（按出口 IP 计），
   早期「未触发任何限流/额度」的结论已不成立；现网靠 socks 代理池轮换出口 IP 规避。

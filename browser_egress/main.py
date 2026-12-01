@@ -1523,7 +1523,10 @@ async def generate(req: GenReq):
               f"body={(sub['body'] or '')[:120]!r}", flush=True)
         if sub["status"] != 200:
             entry["errors"] += 1
-            entry["err_streak"] += 1
+            # 413/422 是请求参数问题，与页面/出口状态无关：不记页面故障，
+            # 否则一张超小图就能把好页面推进「连错 3 次就重建」（20s 重建成本）。
+            if sub["status"] not in (413, 422):
+                entry["err_streak"] += 1
             body = sub["body"][:200]
             if sub["status"] == 403:
                 # 三个出口都 403 才算一次"上游在拒绝浏览器"（单个坏 IP 不算）。
@@ -1543,6 +1546,16 @@ async def generate(req: GenReq):
             if sub["status"] == 403:
                 return JSONResponse(status_code=403,
                                     content={"error": f"submit 403: {body}"})
+            # 413/422 = 上游对**请求参数本身**的校验（图太大 / 短边 <256px 等）：
+            # 换出口、重试都无用，折成 502 只会让上层回"上游暂时不可用"，客户端
+            # 于是无限重试（2026-12-01 实测：Images[2] 短边不足被报成 502）。
+            # 原样上报，由上层映射成 4xx 并给出可执行的修复建议。
+            if sub["status"] in (413, 422):
+                return JSONResponse(status_code=sub["status"],
+                                    content={"error": f"submit {sub['status']}: {body}"})
+            # 其余 4xx（400）多是本适配层的请求形状问题（如 composition 与
+            # canvas 冲突），语义上是服务端 bug，仍按 502 上行，避免把内部
+            # 契约错误伪装成"客户端输入有误"。
             return JSONResponse(status_code=502,
                                content={"error": f"submit {sub['status']}: {body}"})
         entry["err_streak"] = 0

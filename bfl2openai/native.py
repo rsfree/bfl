@@ -446,9 +446,16 @@ async def _bridge_run(token: str, image_png: bytes, prompt: str, boxes: list[dic
                         ttl_s=_BRIDGE_TOMBSTONE_TTL)
         log.info("native bridge done token=%s %d bytes", token[:16], len(media or b""))
     except browser_egress_client.BrowserEgressError as exc:
-        await store.put(key, {"status": "error", "error": str(exc)[:300]},
+        # 422 是上游对 images 的校验（短边 <256px 等）：给调用方可执行的原因，
+        # 不要把上游原文（含 CF ray / 内部结构）写进 details。
+        msg = str(exc)
+        if exc.status == 422:
+            msg = ("input images rejected by upstream: each image must be at "
+                   "least 256x256 pixels")
+        await store.put(key, {"status": "error", "error": msg[:300]},
                         ttl_s=_BRIDGE_TTL_DONE)
-        log.warning("native bridge failed token=%s status=%s", token[:16], exc.status)
+        log.warning("native bridge failed token=%s status=%s: %s",
+                    token[:16], exc.status, _redact_upstream(exc))
     except Exception as exc:  # noqa: BLE001
         await store.put(key, {"status": "error", "error": f"bridge: {exc}"[:300]},
                         ttl_s=_BRIDGE_TTL_DONE)
