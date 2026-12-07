@@ -15,7 +15,7 @@ from .upstream import new_box_id
 
 def mask_to_boxes(mask_png: bytes, min_fraction: float = 0.005) -> list[dict[str, Any]]:
     """Convert an OpenAI-style mask (transparent pixels = editable area) into
-    normalized bounding boxes: [{id, box{x,y,w,h}, source:"mask"}].
+    normalized bounding boxes: [{id, box{x,y,w,h}, source:"user"}].
 
     Connected-component labeling via BFS on downscaled alpha to stay fast.
     """
@@ -61,7 +61,10 @@ def mask_to_boxes(mask_png: bytes, min_fraction: float = 0.005) -> list[dict[str
                         "w": round((maxx - minx + 1) / w, 4),
                         "h": round((maxy - miny + 1) / h, 4),
                     },
-                    "source": "mask",
+                    # 上游 3.1 的 source 枚举只有 user|detection|assistant
+                    # （2026-12-07 实测：mask 会被 400 拒绝）。OpenAI mask
+                    # 本身就代表用户指定区域，归到 user 语义最准确。
+                    "source": "user",
                 }
             )
     return boxes

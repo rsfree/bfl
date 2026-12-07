@@ -1,16 +1,21 @@
-# bfl2openai — flux-tools.bfl.ai 独立适配器（OpenAI Images + BFL 官方原生 双端点）
+# bfl2openai — flux-tools.bfl.ai 独立适配器（FLUX 3.1 / OpenAI Images + BFL 原生）
 
-把 [flux-tools.bfl.ai/precise-editing](https://flux-tools.bfl.ai/precise-editing)
-（Black Forest Labs 官方 Playground）的编辑能力逆向后，包装成**独立服务**，同时暴露两种方言：
+把 [flux-tools.bfl.ai/image-studio](https://flux-tools.bfl.ai/image-studio)
+（Black Forest Labs 官方 Playground）的生成能力逆向后，包装成**独立服务**，
+同时暴露两种方言：
 
 1. **OpenAI Images API**（`/v1/images/*`）——本项目的起点；
 2. **BFL 官方原生格式**（`/v1/flux-3-image` + `/v1/get_result`，对齐
-   [docs.bfl.ai](https://docs.bfl.ai/flux_3/flux3_image_generate) 与
+   [docs.bfl.ai](https://docs.bfl.ai/flux_3/flux31_image_overview) 与
    `api.bfl.ai/openapi.json`）——官方 API 客户端可无缝换 base 指到本服务。
 
 上游匿名可用（无需 BFL API Key），通过 `curl_cffi` Chrome 指纹通过 Vercel 检查点。
 
-## 生成分辨率档位（2026-10-09 全档实测，i2i，256px 输入，aspect auto）
+> **2026-12-07 起：只实现 FLUX 3.1，MPS 全部移除。** 所有模型名兜底到
+> `flux-3-1-image` + `speed=fast`；输出上限 2k，超过 2k 的请求直接 422。
+> MPS / COS / 4k-8k 复合代码已删除。
+
+## 生成分辨率档位（2026-10-09 实测，2026-12-07 收敛到 2k）
 
 | `resolution` | 实测输出 | 状态 |
 |---|---|---|
@@ -18,13 +23,10 @@
 | `1k` | 1024×1024 | OK（40s） |
 | `1.5k` | 1536×1536 | OK（Playground 默认） |
 | `2k` | 2048×2048 | OK（36s） |
-| `4k` | — | **403 "4K resolution is available to BFL accounts only."**（匿名拒绝） |
+| `4k` / `8k` | — | **422：MPS 已移除，不支持 >2k** |
 
-**4k/8k 走复合**：`resolution=4k|8k`（原生端点）= 2k 生成 + 腾讯云 MPS 超分 ×2/×4
-（ProcessImage `AdvancedSuperResolutionConfig`，Type=ultra, Mode=percent；
-输出 SignUrl 约 1 小时有效）。需要 `MPS_SECRET_ID`/`MPS_SECRET_KEY` 环境变量，
-未配置时 4k/8k 请求返回 503（**在任何生成消耗之前**拒绝）。参考设计：image-adapter
-`docs/08`（归档于 `../analysis/image-adapter-draft/`，本项目为独立实现）。
+所有超过 2k 的请求（`resolution` 或 `size`/`width` 长边）在**提交前** 422，
+不静默降级、不消耗生成额度。
 
 ## 上传句柄与异步任务（jimeng 形状）
 
@@ -33,7 +35,8 @@ POST /v1/uploads                            multipart file（可重复）
 → {"files":[{"id","ref":"@image#1:Clipboard_Screenshot.png","filename","size","expires_in":3600}]}
 
 POST /async/v1/images/generations           受理：202 + {"task_id"} + Location
-                                            body = 原生 generate 形状；prompt 里可写
+                                            body 与同步一致：`image` 可 string | string[]
+                                            （也兼容 legacy `images`）；prompt 里可写
                                             "@image#1:Clipboard_Screenshot.png" 句柄
                                             （受理时即改写为 BFL <ref_image_K> 并并入 images）
 GET  /async/v1/images/generations/{task_id} 非终态 202 {task_id,status}；
@@ -55,19 +58,16 @@ DELETE /async/v1/images/generations/{task}  终态才可删；in-flight 400（�
 之后若配置了 `BFL2OPENAI_FALLBACK_PROXY`（如轮换代理池入口）再走 **2 次代理出口**
 （新会话 + 新出口 IP）。默认未配置代理，仅直连重试。
 
-## 4k/8k 复合（MPS 超分）
+## 分辨率上限（MPS 已移除）
 
-匿名生成上限 2k（4k 上游直接 403），因此**任何超过 2k 的客户端请求自动走复合**，
-不存在独立的超分端点：
+匿名生成上限 2k，且本服务**不再做超分**：
 
-- 原生门：`resolution: "4k" | "8k"`
-- OpenAI 门：`size` 长边 >2048（如 `"4096x4096"`）或 `resolution: "4k"|"8k"`
+- 原生门：`resolution: "4k" | "8k"` → 422；`width/height` 长边 >2048 → 422
+- OpenAI 门：`size` 长边 >2048（如 `"4096x4096"`）或 `resolution: "4k"|"8k"` → 422
+- 异步门：同上
 
-流程：2k 生成 → 产物经本服务上传 COS（`agi-1436636638` @ ap-singapore）→
-MPS `ProcessImage`（COS 输入，Type=ultra，percent ×2/×4）→ `DescribeImageTaskDetail`
-轮询 → 输出 COS 对象 → 预签名下载链。实测：2k 生成 ~30s + 超分 ~5-15s，
-产物 4096² PNG（17MB）。注意 MPS 自己去拉 playground media URL 会被 429
-（实测任务失败记录），所以输入必须经 COS 中转。
+所有拦截都发生在提交之前，不消耗上游生成额度。产物 url 走本地 blob
+（24h），不再依赖 COS。
 
 ## BFL 官方原生端点
 
@@ -75,24 +75,32 @@ MPS `ProcessImage`（COS 输入，Type=ultra，percent ×2/×4）→ `DescribeIm
 > 现在 sidecar 在位时，`/v1/flux-3-image` 受理即回 `{id, polling_url}`，生成在后台任务里
 > **经 2090 槽位池**跑浏览器出口（20-30s；403/429 换槽，与 `/v1/images/*` 同一套账本），
 > `/v1/get_result` 只读任务状态（Generating/Ready/Error），
-> Ready 的 `result.sample` 是 24h COS 预签名链（无 COS 时是本服务代理链）。
-> 4k/8k 复合同样在后台任务里完成（2k 生成 + CI/MPS 超分）。sidecar 不在才回落直连。
+> Ready 的 `result.sample` 是本服务 24h blob 代理链。
+> 最多 2k；超过 2k 的请求在提交前 422。sidecar 不在才回落直连。
 
 ```
-POST /v1/flux-3-image        官方 JSON：prompt*、images(string|[string]，URL/base64，≤10)、
-                             width/height(精确像素，[256,6256]；t2i ≤16.8MP、
-                               带参考图 ≤4MP；必须成对，覆盖 resolution/aspect_ratio)、
-                             aspect_ratio(auto)、resolution(见上表，默认 1k)、
-                             safety_tolerance/grounding/version(接受即丢弃，上游无对应旋钮)、
-                             bounding_boxes(扩展：[{"id","bbox":[x1,y1,x2,y2],"desc"}]，0~1000 坐标，
-                                            映射到 Playground 区域指令通道)
-→ {"id":"<pollToken>","polling_url":"…/v1/get_result?id=…","cost":null,"input_mp":null}
+POST /v1/flux-3.1-image      官方 FLUX 3.1 JSON（/v1/flux-3-1-image 同义；
+                             /v1/flux-3-image 为历史别名）：
+  prompt*                    string
+  images                     string | string[]，URL/base64，≤10（带 mask ≤9）
+  mask                       **422**：Playground 上游只认 boxes，不做伪 bbox
+  width/height               官方 0.25MP~16.8MP、≤8:1；本部署匿名上限 2048px
+  aspect_ratio               官方枚举（21:9…9:21、match_first_image、auto）
+  resolution                 1MP/2MP/1k/2k/hd/fhd/auto/match_first_image 可兑现；
+                             4MP/8MP/12MP/16MP/4k/qhd/uhd → 422（超 2k 上限）
+  mode                       fast | quality（官方路径默认 quality；别名默认 fast）
+  output_format              jpeg | png（本地转码）
+  bounding_boxes             官方 0~1 [y_min,x_min,y_max,x_max]，≤32；
+                             from/src_bbox（参考对象移动）→ 422
+  safety_tolerance           只接受缺省/2；其它值 → 422（上游无此旋钮）
+  grounding                  只接受 off；auto/force → 422
+  user / version             接受并忽略（version 只允许 latest）
+  webhook_url/secret         **422**（本服务只支持轮询）
+→ {"id","polling_url","cost":null,"input_mp":null,"output_mp":null}
 
 GET  /v1/get_result?id=      → {"id","status":"Pending|Ready|Error","result":{"sample":url},
                                 "progress","details"}
-GET  /v1/flux3-image/results/{imageToken}    sample URL 的实际图片（PNG）
-POST /v1/flux3-image/upscale 同步超分：{"image":"<公网URL或imageToken>","percent":2.0}
-                             → {"url":"<SignUrl>","percent":2.0}
+GET  /v1/flux3-image/results/{imageToken}    sample 的实际图片（JPEG/PNG 按内容）
 ```
 
 说明：
@@ -100,23 +108,26 @@ POST /v1/flux3-image/upscale 同步超分：{"image":"<公网URL或imageToken>",
 - **鉴权**：`POST /v1/flux-3-image` 接受官方 `x-key` 头，设 `BFL_NATIVE_API_KEY`
   后强制校验（缺省不校验）。**`GET /v1/get_result` 永不校验** —— `polling_url`
   是能力 URL，官方客户端拿到后裸 GET、不带任何头；`id`（桥路径 uuid4 /
-  直连路径上游 pollToken）即凭证。产物端点与 COS 预签名 sample 本来也免鉴权，
+  直连路径上游 pollToken）即凭证。产物端点本来就是能力 URL，也免鉴权，
   在轮询上加 key 保护不了资源，只会让每次轮询 401（2026-11-05 生产实测）。
-- **bbox/layout 是 prompt 约定**（官方文档原文）：`{"id","bbox":[0-1000],"desc"}` 行
-  JSON 拼进 prompt + `<id>` 占位符 —— 该写法原样透传即可，模型直接消费；
-  `bounding_boxes` 扩展字段才走 Playground 的区域指令通道（每区域独立 instruction）。
+- **bounding_boxes 两种坐标都收**：官方 3.1 是 0~1 的
+  `[y_min, x_min, y_max, x_max]`；历史 0~1000 的 `[x1, y1, x2, y2]` 继续兼容
+  （按数值是否 >1 自动判别）。最多 32 个；`from`/`src_bbox` 参考对象移动暂不支持。
 - **webhook 不支持**（仅轮询）；`images` 的 URL 输入由本服务代为下载。
+- **官方 3.1 字段的实现边界**：能兑现的直接生效（mode/resolution/width/height/
+  aspect_ratio/bbox/output_format）；上游没有旋钮的（mask/grounding/safety_tolerance/
+  webhook/from+src_bbox）一律 422，**不静默丢弃**。
 - t2i（无 `images`）按 `mode=t2i` 提交上游，2026-11-05 公网实测已出图。
 - **`width/height` 的落地方式**：Playground 上游只有「档位 + 比例」，没有精确宽高旋钮。
   本服务按「能覆盖目标长边的最小档位 + 最近合法比例」提交，拿到图后先 cover-crop
   到目标比例、再 LANCZOS 到精确像素（`2048×2048` 正好落在 2k/1:1，**不做任何重编码**）。
-  长边 >2048 走 2k 生成 + MPS ×2/×4 复合，再裁到精确尺寸；MPS 未配置时在生成前
-  返回 503。像素契约与官方一致，但非档位尺寸是「生成后裁切」，不是模型原生按该像素生成。
+  长边 >2048 在提交前直接 422（MPS 已移除）。像素契约与官方一致，但非档位尺寸
+  是「生成后裁切」，不是模型原生按该像素生成。
 
 ### curl 示例
 
 > `$KEY` = 部署里的 `BFL_NATIVE_API_KEY`。**轮询不要带任何头** —— `polling_url` 本身就是凭证。
-> 生成通常 20~40s（4k/8k 复合更久）；公网 `bfl.1task.cn` 的轮询会间歇性吃 25s 超时，
+> 生成通常 8~40s；公网 `bfl.1task.cn` 的轮询会间歇性吃 25s 超时，
 > 客户端必须自带重试，否则会把正常任务误判为失败。
 
 **文生图（无 `images`）**
@@ -162,7 +173,7 @@ for i in $(seq 1 60); do
 done
 ```
 
-**取图**（`result.sample` 是 24h COS 预签名链）
+**取图**（`result.sample` 是 24h 本地 blob 代理链）
 
 ```bash
 curl -sS -L -o out.png "$(echo "$R" | python3 -c 'import json,sys;print(json.load(sys.stdin)["result"]["sample"])')"
@@ -175,17 +186,19 @@ curl -sS -L -o out.png "$(echo "$R" | python3 -c 'import json,sys;print(json.loa
 ### 1. 提交任务
 
 ```
-POST https://flux-tools.bfl.ai/api/flux3-image/generate
+POST https://flux-tools.bfl.ai/api/flux3-image/generate?source=image_studio
 Content-Type: multipart/form-data
 （匿名，无 Authorization；但 POST 必须带 Origin/Referer/sec-fetch-* 同源头，否则 403 空体）
 ```
 
 | 字段 | 类型 | 实测值 |
 | --- | --- | --- |
-| `mode` | string | `i2i` |
+| `mode` | string | `t2i` / `i2i` |
+| `model` | string | `flux-3-1-image`（本服务固定；上游另有 `flux-3-image` / `flux-3-image-klein`） |
+| `speed` | string | `fast` / `quality`（仅 3.1 认） |
 | `prompt` | string | 全局指令；region 模式下可为空串 |
 | `aspectRatio` | string | `auto` |
-| `resolution` | string | `1.5k` |
+| `resolution` | string | `1k`（本服务默认），档位 768sq/1k/1.5k/2k |
 | `boxes` | JSON 字符串 | `[{"id":"b-muzslh3m-4","box":{"x":0.3,"y":0.3,"w":0.4,"h":0.4},"instruction":"change the wheels to gold","source":"user"}]`（0~1 归一化坐标） |
 | `image` | file(png) | 当前画布整图（约 4MB PNG） |
 | `references` | JSON 字符串 | `[]`（参考图，未验证非空结构） |
@@ -292,7 +305,7 @@ curl -s --noproxy '*' -X POST http://127.0.0.1:8977/v1/images/edits \
   **size 像素写法决定档位（2026-10-26 补，10-27 加 768）**：`"768x768"`→768sq、
 `"1024x1024"`→1k、`"1536x1024"`→1.5k、`"2048x2048"`→2k（OpenAI 客户端按 size 预期
 输出像素，此前一律落默认 1.5k 档，"1024x1024" 实际出 1536²）；比例写法不受影响；
-**显式 `resolution` 永远优先**；长边 >2048 照旧走 MPS 升采样复合。
+**显式 `resolution` 永远优先**；长边 >2048 直接 422（MPS 已移除）。
   长边 ≤768 一律落 768sq（上游真实档位，实测真出 768×768）；此前缺这一档，
   `size=768x768` 会被上舍入到 1k 拿 1024²。**注意档位是上舍入取档，不是逐像素精确**：
   介于两档之间的尺寸会拿到上一档的像素（如 800→1k 得 1024²）。
@@ -301,31 +314,32 @@ curl -s --noproxy '*' -X POST http://127.0.0.1:8977/v1/images/edits \
   分隔符 `x` / `×` / `*` / 大小写不敏感，都走同一套解析。修前只认小写 `x` 的像素写法：
   `size:"3:2"` 静默落 `auto`（横图请求回来是 1488×2731 竖图，无报错），
   `"1536×1024"`（全角乘号）同样失效且长边也解析不到。非法值（`"foo"`、`"10:1"`）
-  仍 fallback `auto`。像素写法的长边还会参与升采样判断（>2048 走 MPS），
+  仍 fallback `auto`。像素写法的长边超过 2048 会直接 422（MPS 已移除），
   比例写法只影响 `aspectRatio`。映射单测见 `tests/test_size_ratio.py`。
-- `GET /v1/images/results/{imageToken}` — 代理上游 media 字节流（配 `response_format=url` 用）。
-- `GET /v1/models` — 规范名 + 全部别名（别名用 `root` 指回规范名）。
+- `GET /v1/images/results/{imageToken}` — 本地 blob（24h）或上游 media 代理。
+- `GET /v1/models` — 规范名 + 全部历史别名（别名用 `root` 指回规范名）。
 - `GET /healthz` — `{ok, model, aliases, upstream}`。
 
-### 模型名与别名（2026-10-26）
+### 模型路由与别名（2026-12-07）
 
-上游只有一个模型：`BFL2OPENAI_MODEL`（默认 `flux-precise-edit`）决定它是谁，
-请求体里的 `model` **不参与路由**——传什么名字都出同一张图。别名的意义只是
-让客户端用自己熟悉的叫法调用、并能在 `/v1/models` 里被发现：
+本服务**只实现 FLUX 3.1**（image-studio 端点）。所有对外模型名都兜底到
+`flux-3-1-image`，默认 `speed=fast`；只有显式 quality 名字走 quality。
 
-| 名字 | 来源 |
-|---|---|
-| `flux-precise-edit` | 规范名（`BFL2OPENAI_MODEL`） |
-| `flux-3-image` | BFL 官方原生端点的叫法 |
-| `flux-3` | 短名，new-api 渠道里实际在用的写法 |
-| `flux-kontext-max` / `flux-kontext-pro` | kontext 系列的叫法 |
+| 对外 `model` | 上游 `model` | `speed` |
+|---|---|---|
+| `flux-3.1-image`（规范名，`BFL2OPENAI_MODEL`） | `flux-3-1-image` | `fast` |
+| `flux-3.1` | `flux-3-1-image` | `fast` |
+| `flux-3.1-image-quality` | `flux-3-1-image` | `quality` |
+| `flux-precise-edit` / `flux-3-image` / `flux-3` / `flux-kontext-*` / `flux-3-image-klein` | `flux-3-1-image` | `fast` |
 
+- 每个请求都显式下发 `model`，不吃 playground 缺省值。
+- **命名陷阱**：对外是点号 `flux-3.1-image`，上游枚举是连字符
+  `flux-3-1-image`；写错会 400（2026-11-16 的 `flux-3-klein` 已踩过一次）。
 - 列表与识别均**大小写不敏感**、忽略首尾空白；`BFL2OPENAI_MODEL_ALIASES`
-  （逗号或分号分隔）覆盖默认这几个。
+  （逗号或分号分隔）可再追加历史别名。
 - 响应头回写 `X-Bfl-Model-Requested` / `X-Bfl-Model-Resolved`，可确认没落到别的渠道。
-- 默认**宽松**：未登记的名字照样出图（兼容层的本分），只记日志；要收紧设
-  `BFL2OPENAI_MODEL_STRICT=1` → 未登记名字直接 404 `model_not_found`，
-  让「渠道配错了名字」当场暴露，而不是静默扣量。
+- 默认**宽松**：未登记的名字照样出图（3.1 fast 兜底），只记日志；要收紧设
+  `BFL2OPENAI_MODEL_STRICT=1` → 未登记名字直接 404 `model_not_found`。
 
 ### 鉴权（适配器自身）
 

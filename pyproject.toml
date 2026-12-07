@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "bfl2openai"
 version = "0.2.0"
-description = "flux-tools.bfl.ai precise editing adapter: OpenAI Images + BFL native endpoints, MPS upscale to 4k/8k"
+description = "flux-tools.bfl.ai image-studio adapter for FLUX 3.1: OpenAI Images + BFL native endpoints, up to 2k"
 requires-python = ">=3.10"
 dependencies = [
   "fastapi>=0.110",

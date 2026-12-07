@@ -49,7 +49,6 @@ def client():
 @pytest.fixture()
 def bridge(monkeypatch):
     monkeypatch.setattr(bec, "configured", lambda: True)
-    monkeypatch.setattr(native.mps, "configured", lambda: False)
     calls: dict = {}
 
     async def fake_generate(**kwargs):
@@ -149,8 +148,6 @@ def test_aspect_for_size(size, ratio):
     ((1024, 768), "1k", None),
     ((1500, 1000), "1.5k", None),
     ((2048, 2048), "2k", None),
-    ((3000, 2000), "4k", 2),
-    ((5000, 3000), "8k", 4),
 ])
 def test_tier_for_exact(size, tier, magnify):
     assert native._tier_for_exact(*size) == (tier, magnify)
@@ -226,11 +223,10 @@ def test_reference_budget_is_422(client, bridge):
     assert bridge == {}
 
 
-def test_exact_above_2k_requires_mps(client, bridge):
+def test_exact_above_2k_is_422(client, bridge):
     r = client.post("/v1/flux-3-image",
                     json={"prompt": "x", "width": 3000, "height": 2000})
-    assert r.status_code == 503
-    assert "MPS" in r.json()["detail"]
+    assert r.status_code == 422
     assert bridge == {}
 
 
@@ -241,7 +237,6 @@ def test_server_wires_pool_generator_into_native():
 
 def test_bridge_uses_injected_generator(client, monkeypatch):
     monkeypatch.setattr(bec, "configured", lambda: True)
-    monkeypatch.setattr(native.mps, "configured", lambda: False)
     seen: dict = {}
 
     async def fake_generate(**kwargs):
@@ -258,26 +253,9 @@ def test_bridge_uses_injected_generator(client, monkeypatch):
     assert seen["aspect_ratio"] == "1:1"
 
 
-def test_exact_above_2k_fits_upgraded_bytes(client, bridge, monkeypatch):
-    monkeypatch.setattr(native.mps, "configured", lambda: True)
-    uploaded: list[str] = []
-
-    async def fake_up(key, magnify, data):
-        assert magnify == 2
-        return _PNG
-
-    async def fake_upload(data, key):
-        uploaded.append(key)
-
-    monkeypatch.setattr(native.mps, "ci_super_resolve_cos", fake_up)
-    monkeypatch.setattr(native.mps, "upload_to_cos", fake_upload)
-    monkeypatch.setattr(native.mps, "cos_presigned_get",
-                        lambda path, ttl_s=3600: f"https://cos.test{path}")
-
+def test_exact_above_2k_is_rejected(client, bridge):
+    """MPS removed: exact sizes with a long edge >2048 cannot be served."""
     r = client.post("/v1/flux-3-image",
                     json={"prompt": "x", "width": 3000, "height": 2000})
-    assert r.status_code == 200, r.text
-    body = _poll(client, r.json()["id"])
-    assert body["status"] == "Ready", body
-    assert bridge["resolution"] == "2k"
-    assert any(k.endswith("-3000x2000.png") for k in uploaded)
+    assert r.status_code == 422
+    assert bridge == {}

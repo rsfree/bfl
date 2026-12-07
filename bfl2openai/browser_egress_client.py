@@ -179,6 +179,8 @@ async def generate(image_png: bytes, prompt: str, aspect_ratio: str,
                    refs: list[bytes] | None = None,
                    ref_mode: str | None = None,
                    proxy_slot: int | None = None,
+                   model: str | None = None,
+                   speed: str | None = None,
                    deadline: float | None = None) -> bytes:
     """经浏览器 sidecar 完成一次生成，返回图片字节。失败抛 BrowserEgressError。
 
@@ -203,6 +205,10 @@ async def generate(image_png: bytes, prompt: str, aspect_ratio: str,
         "references": references_json or "[]",
         "refs": [base64.b64encode(r).decode() for r in (refs or [])],
         "ref_mode": ref_mode,
+        # 上游 model/speed：必须显式发，不能吃上游缺省值（2026-12-07 起
+        # playground 默认已切 3.1）。speed 只对 3.1 下发。
+        "model": model,
+        "speed": speed,
         # 2090 pin 模式：指定本次必须走哪个出口槽位。给了就必须钉死，
         # 否则「这次成功算到哪个 IP 头上」会失真，配额就白记了。
         "proxy_slot": proxy_slot,

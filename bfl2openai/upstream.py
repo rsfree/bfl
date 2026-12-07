@@ -98,7 +98,7 @@ class UpstreamError(Exception):
 
 
 def _session_direct() -> AsyncSession:
-    """强制直连（腾讯云内网：COS 上传/签名/CI 超分——不该绕代理）。"""
+    """强制直连（不经代理出口）。"""
     return AsyncSession(impersonate="chrome", trust_env=False, timeout=SUBMIT_TIMEOUT_S)
 
 
@@ -165,7 +165,7 @@ async def _resilient_get(url: str, params: dict | None = None,
     raise UpstreamError(f"{label} failed after {len(attempts)} attempts: {last}")
 
 
-def _browser_headers(base_url: str, referer_path: str = "/precise-editing") -> dict[str, str]:
+def _browser_headers(base_url: str, referer_path: str = "/image-studio") -> dict[str, str]:
     # POST /api/flux3-image/generate returns an empty 403 without these
     # same-origin markers; GET endpoints tolerate their absence.
     return {
@@ -206,7 +206,7 @@ async def submit_generation(
         # "auto" means "derive from the canvas" -- without one the upstream
         # demands an explicit ratio ("Choose an aspect ratio for the canvas.",
         # measured 2026-10-09). Square is the neutral t2i default (t2i
-        # verified live the same day: 4k composite produced a real landscape).
+        # verified live the same day: it produced a real landscape).
         fields[2] = ("aspectRatio", "1:1")
     try:
         # 多参考图：联合预算规范化（主图 60% + 参考图均分），再以重复文件
@@ -306,7 +306,7 @@ async def _submit_generation_impl(
         try:
             async with session as s:
                 r = await s.post(
-                    f"{base_url}/api/flux3-image/generate",
+                    f"{base_url}/api/flux3-image/generate?source=image_studio",
                     multipart=mp,
                     headers=_browser_headers(base_url),
                 )

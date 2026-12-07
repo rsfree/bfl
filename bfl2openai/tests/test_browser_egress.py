@@ -60,6 +60,27 @@ def test_round_robin_alternates(monkeypatch):
     assert seen == ["http://a:8011", "http://b:8011"]
 
 
+def test_payload_carries_model_and_speed(monkeypatch):
+    """model 必须显式下发（上游默认已切 3.1）；speed 只跟 3.1 走。"""
+    seen = {}
+
+    def fake_post(url, payload, timeout=None):
+        seen.update(payload)
+        return _OK
+
+    monkeypatch.setattr(cl, "_post", fake_post)
+    _run(cl.generate(b"png", "p", "1:1", "1k", "i2i",
+                     model="flux-3-1-image", speed="fast"))
+    assert seen["model"] == "flux-3-1-image"
+    assert seen["speed"] == "fast"
+
+    seen.clear()
+    _run(cl.generate(b"png", "p", "1:1", "1k", "i2i",
+                     model="flux-3-image"))
+    assert seen["model"] == "flux-3-image"
+    assert seen["speed"] is None
+
+
 def test_each_process_gets_its_own_phase(monkeypatch):
     """worker 间相位不同：两个"新进程"的首发不该都落在同一实例。"""
     seen = []

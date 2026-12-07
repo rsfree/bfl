@@ -102,7 +102,6 @@ def sidecar(monkeypatch):
 
 
 def test_primary_path_feeds_sidecar_compressed_bytes(client, sidecar, monkeypatch):
-    monkeypatch.setattr(server.mps, "configured", lambda: False)
     big = _noise_png()
     with SAMPLE.open("rb") as ref:
         r = client.post(

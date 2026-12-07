@@ -28,7 +28,6 @@ Covered:
 from __future__ import annotations
 
 import base64
-import importlib.util
 import json
 from pathlib import Path
 
@@ -36,14 +35,9 @@ import pytest
 
 BFL_DIR = Path(__file__).resolve().parents[1]
 
-spec = importlib.util.spec_from_file_location(
-    "bfl2openai_upscale_test", BFL_DIR / "upscale.py"
-)
-# the module does `from . import upstream` -- import it as a package module
 import sys  # noqa: E402
 
 sys.path.insert(0, str(BFL_DIR.parent))
-from bfl2openai import upscale as mps  # noqa: E402
 from bfl2openai.native import _boxes_native  # noqa: E402
 
 RAW = b"\x89PNG-small"
@@ -75,74 +69,6 @@ def test_bbox_without_four_numbers_refused():
         _boxes_native([{"bbox": [1, 2, 3]}])
 
 
-# ---------------------------------------------------------------- TC3
-
-
-def _with_creds(monkeypatch):
-    monkeypatch.setattr(mps, "SECRET_ID", "AKIDexample")
-    monkeypatch.setattr(mps, "SECRET_KEY", "kSecret")
-    monkeypatch.setattr(mps, "REGION", "ap-shanghai")
-
-
-def test_tc3_signature_is_deterministic(monkeypatch):
-    _with_creds(monkeypatch)
-    monkeypatch.setattr(mps.time, "time", lambda: 1_700_000_000)
-    h1 = mps._tc3_headers("ProcessImage", {"a": 1})
-    h2 = mps._tc3_headers("ProcessImage", {"a": 1})
-    assert h1["Authorization"] == h2["Authorization"]
-    assert "credential=akidexample/2023-11-14/mps/tc3_request" in (
-        h1["Authorization"].lower().replace(" ", "")
-    )
-    assert h1["X-TC-Action"] == "ProcessImage"
-    assert h1["X-TC-Version"] == "2019-06-12"
-
-
-def test_tc3_signature_changes_with_body(monkeypatch):
-    _with_creds(monkeypatch)
-    monkeypatch.setattr(mps.time, "time", lambda: 1_700_000_000)
-    a = mps._tc3_headers("ProcessImage", {"a": 1})
-    b = mps._tc3_headers("ProcessImage", {"a": 2})
-    assert a["Authorization"] != b["Authorization"]
-
-
-def test_unconfigured_signer_raises(monkeypatch):
-    monkeypatch.setattr(mps, "SECRET_ID", "")
-    monkeypatch.setattr(mps, "SECRET_KEY", "")
-    with pytest.raises(RuntimeError):
-        mps._tc3_headers("ProcessImage", {})
-
-
-# ---------------------------------------------------------------- MPS state
-
-
-def test_finished_success_yields_sign_url():
-    response = {
-        "Status": "FINISH",
-        "ImageProcessTaskInfoSet": [
-            {"Status": "SUCCESS",
-             "Output": {"SignUrl": "https://cos.example/x.png?sign=1"}}
-        ],
-    }
-    assert mps._finished(response) == ("https://cos.example/x.png?sign=1", None)
-
-
-def test_finished_processing_is_pending():
-    response = {
-        "Status": "RUNNING",
-        "ImageProcessTaskInfoSet": [{"Status": "PROCESSING", "Output": {}}],
-    }
-    assert mps._finished(response) == (None, None)
-
-
-def test_finished_without_success_is_an_error():
-    response = {
-        "Status": "FINISH",
-        "ImageProcessTaskInfoSet": [{"Status": "FAIL", "Output": {}}],
-    }
-    url, err = mps._finished(response)
-    assert url is None and err and "FAIL" in err
-
-
 # ---------------------------------------------------------------- via TestClient
 
 
@@ -167,7 +93,7 @@ def test_native_prompt_required(client):
 def test_native_resolution_enum(client):
     r = client.post("/v1/flux-3-image", json={"prompt": "x", "resolution": "3k"})
     assert r.status_code == 422
-    assert "8k" in r.json()["detail"][0]["msg"]  # composite tiers advertised
+    assert "2k" in r.json()["detail"][0]["msg"]  # only up to 2k now
 
 
 def test_native_too_many_images(client):
@@ -194,22 +120,22 @@ def test_native_bad_image_spelling_refused_locally(client, monkeypatch):
     assert not called
 
 
-def test_native_composite_without_mps_is_503_before_submission(client, monkeypatch):
-    """4k is refused anonymously upstream; the composite must not spend a
-    generation when MPS is not configured."""
-    monkeypatch.setattr(mps, "SECRET_ID", "")
-    monkeypatch.setattr(mps, "SECRET_KEY", "")
+def test_native_4k_rejected_before_submission(client, monkeypatch):
+    """MPS removed: 4k and >2k exact sizes must 422 before any generation."""
     called = {}
     monkeypatch.setattr(
         "bfl2openai.upstream.submit_generation",
         lambda **kw: called.__setitem__("called", True) or "tok",
     )
-    r = client.post(
-        "/v1/flux-3-image",
-        json={"prompt": "x", "images": [DATA_URI], "resolution": "4k"},
-    )
-    assert r.status_code == 503
-    assert "MPS" in r.json()["detail"]
+    for body in (
+        {"prompt": "x", "images": [DATA_URI], "resolution": "4k"},
+        {"prompt": "x", "resolution": "8k"},
+        {"prompt": "x", "width": 4096, "height": 4096},
+    ):
+        r = client.post("/v1/flux-3-image", json=body)
+        assert r.status_code == 422, body
+        body_text = json.dumps(r.json(), ensure_ascii=False)
+        assert "2k" in body_text or "2048" in body_text
     assert not called
 
 
@@ -268,14 +194,14 @@ def test_polling_url_uses_public_base(client, monkeypatch):
 def test_native_poll_maps_states(client, monkeypatch):
     import asyncio
 
-    # 无 COS 回退分支：不触发转存，sample 走本服务代理链接
-    monkeypatch.setattr("bfl2openai.native.mps.SECRET_ID", "")
-    monkeypatch.setattr("bfl2openai.native.mps.SECRET_KEY", "")
-
     async def fake_poll(token):
         return {"status": "ready", "imageToken": "img-9"}
 
+    async def fake_media(token):
+        return RAW
+
     monkeypatch.setattr("bfl2openai.native.upstream.poll_once", fake_poll)
+    monkeypatch.setattr("bfl2openai.native.upstream.fetch_media", fake_media)
     r = client.get("/v1/get_result", params={"id": "tok-123"})
     body = r.json()
     assert body["status"] == "Ready"
@@ -513,7 +439,7 @@ def test_native_submit_splits_main_and_references(monkeypatch):
 
     # 单张：无 references
     asyncio.run(async_images.native_submit(
-        {"prompt": "x", "images": ["u1"], "aspect_ratio": "1:1"}, "1k", None, {}))
+        {"prompt": "x", "images": ["u1"], "aspect_ratio": "1:1"}, "1k", {}))
     assert captured["image_png"] == b"png-bytes"
     assert captured["reference_images"] is None
 
@@ -521,7 +447,7 @@ def test_native_submit_splits_main_and_references(monkeypatch):
     captured.clear()
     asyncio.run(async_images.native_submit(
         {"prompt": "x", "images": ["u1", "u2", "u3"], "aspect_ratio": "1:1"},
-        "1k", None, {}))
+        "1k", {}))
     assert captured["image_png"] == b"png-bytes"
     assert [n for _, n in captured["reference_images"]] == ["ref_2.png", "ref_3.png"]
 
@@ -554,22 +480,6 @@ def test_single_image_normalized_before_upload(monkeypatch):
     assert len(out) <= UPSTREAM_BODY_BUDGET
     assert content_type_of(out) == ct
     assert content_type_of(b"\xff\xd8\xff\xe0rest") == "image/jpeg"
-
-
-def test_ci_input_image_keeps_dimensions():
-    """CI 输入：压体积不压尺寸（4k 复合实测：降档导致只出 2k）。"""
-    import io
-    import os
-
-    from PIL import Image
-    from bfl2openai.upscale import ci_input_image
-
-    im = Image.frombytes("RGB", (2048, 2048), os.urandom(2048 * 2048 * 3))
-    buf = io.BytesIO()
-    im.save(buf, "PNG", compress_level=6)
-    out = ci_input_image(buf.getvalue(), budget=4_500_000)
-    assert len(out) <= 4_500_000
-    assert Image.open(io.BytesIO(out)).size == (2048, 2048)  # 尺寸不变！
 
 
 def test_moderation_maps_to_451():

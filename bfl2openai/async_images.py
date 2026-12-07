@@ -22,7 +22,7 @@ Body: the native generate shape (prompt*, images, aspect_ratio, resolution,
 bounding_boxes) plus everything this adapter already accepts there --
 `@image#N:name` upload handles are resolved at ACCEPT time (the store is
 in-process; resolving early means a background task never depends on handle
-survival), and resolution 4k/8k runs the MPS composite inside the task.
+survival). MPS removed: resolutions above 2k are rejected at accept time.
 
 Execution model: one asyncio task per submission, in-memory store. A service
 restart loses tasks -- the upstream is a free playground and re-running is
@@ -33,6 +33,7 @@ deliberately out of scope here.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
@@ -45,7 +46,6 @@ from fastapi.responses import JSONResponse
 
 from . import native
 from . import upstream
-from . import upscale as mps
 from . import store
 from .bridging import ensure_resolution_capacity, parse_boxes
 
@@ -91,6 +91,77 @@ async def _get_for_credential(task_id: str, credential: str) -> dict | None:
     return rec
 
 
+async def _browser_generate_media(payload: dict, resolution: str) -> bytes | None:
+    """sidecar 在位时走浏览器出口（与同步门同一条路径）。
+
+    `upstream.submit_generation` 是 curl_cffi 直连；上游 2026-10-26 起按
+    HTTP/2 指纹 403，所以异步任务必须和同步门一样走 sidecar，否则线上
+    永远只能拿到 403 失败。sidecar 不在（本地/测试）才回落直连。
+    """
+    gen = native._BROWSER_GENERATE
+    if gen is None or not native.browser_egress_client.configured():
+        return None
+    images = [str(x) for x in (payload.get("images") or [])]
+    png = await native._reference_png(images[0]) if images else b""
+    refs: list[tuple[bytes, str]] = []
+    for idx, ref in enumerate(images[1:], start=2):
+        try:
+            refs.append((await native._reference_png(ref), f"ref_{idx}.png"))
+        except Exception as exc:  # noqa: BLE001 — 单张参考失败不拖垮主任务
+            log.warning("async browser reference #%d dropped: %s", idx, exc)
+    if refs and png:
+        # composition：canvas 与 references 互斥，首图并入 references。
+        refs = [(png, "canvas.png"), *refs]
+        png = b""
+    aspect_ratio = str(payload.get("aspect_ratio") or "auto")
+    boxes = parse_boxes(payload.get("boxes"))
+    model = native.default_model()
+    return await gen(
+        image_png=png or b"",
+        prompt=payload["prompt"],
+        aspect_ratio=aspect_ratio,
+        resolution=ensure_resolution_capacity(aspect_ratio, resolution),
+        mode="i2i" if png else "t2i",
+        boxes_json=json.dumps(boxes) if boxes else None,
+        refs=[b for b, _ in refs] or None,
+        model=model["upstream"],
+        speed=model["speed"],
+    )
+
+
+def _canonical_image_refs(payload: dict) -> tuple[list[str] | None, str | None]:
+    """Canonical `image` (string | string[] | null) → internal refs list.
+
+    The sync door has accepted `image` since 2026-10-14; the async door is its
+    isomorphic projection and must accept the same field. `images` stays as a
+    legacy alias for the native/jimeng shape. Both present is ambiguous → 422
+    rather than silently preferring one.
+    """
+    has_image = "image" in payload
+    legacy = payload.get("images")
+    if has_image and legacy not in (None, [], ""):
+        return None, "image and images are mutually exclusive"
+    if not has_image:
+        if isinstance(legacy, str):
+            return ([legacy] if legacy.strip() else []), None
+        if isinstance(legacy, (list, tuple)):
+            return [str(x) for x in legacy], None
+        return [], None
+    image = payload.get("image")
+    if image is None:
+        return [], None
+    if isinstance(image, str):
+        if not image.strip():
+            return None, "image must not be empty"
+        return [image], None
+    if isinstance(image, (list, tuple)):
+        refs = [str(x) for x in image]
+        if any(not r.strip() for r in refs):
+            return None, "image must not contain empty values"
+        return refs, None
+    return None, "image must be a string or array of strings"
+
+
 async def _run_task(task_id: str, payload: dict) -> None:
     rec = await store.get(f"task:{task_id}")
     if rec is None:
@@ -98,36 +169,24 @@ async def _run_task(task_id: str, payload: dict) -> None:
     rec["status"] = "in_progress"
     await store.put(f"task:{task_id}", rec, ttl_s=_TASK_TTL)
     resolution = rec["resolution"]
-    upscale_to = rec["upscale_to"]
     try:
-        poll_token = await native_submit(payload, resolution, upscale_to, rec)
-        if resolution in native.COMPOSITE_TIERS:
-            rec["details"] = {"stage": "generate"}
-        image_token = await upstream.wait_for_result(poll_token)
-        log.info("async task %s generated (imageToken=%s…)", task_id[:12],
-                 image_token[:10])
-
-        data: dict[str, str]
-        if upscale_to:
-            rec["details"] = {"stage": "upscale"}
-            media = await upstream.fetch_media(image_token)
-            object_key = f"upscale/{poll_token[:16]}.png"
-            await mps.upload_to_cos(media, object_key)
-            percent = max(1.0, min(10.0, upscale_to / 2048.0))
-            mps_task = await mps.submit_cos(object_key, percent=percent)
-            sign_url = await mps.wait_done(mps_task)
-            data = {"url": sign_url}  # managed COS link, ~1h validity
+        token: str | None = None
+        media = await _browser_generate_media(payload, resolution)
+        if media is not None:
+            token = uuid.uuid4().hex
+            log.info("async task %s generated via browser egress", task_id[:12])
         else:
-            # 永远不出上游原始链接：media token 分钟级过期（实测 3 分钟即
-            # "Invalid or expired"）且直拉会被 429。COS 凭证在 ⇒ 结果落桶出
-            # 24h 预签名链（与 4k 复合一致）；无凭证时退回本服务结果代理。
+            poll_token = await native_submit(payload, resolution, rec)
+            image_token = await upstream.wait_for_result(poll_token)
+            token = image_token
+            log.info("async task %s generated (imageToken=%s…)", task_id[:12],
+                     image_token[:10])
             media = await upstream.fetch_media(image_token)
-            if mps.configured():
-                key = f"results/{image_token[:16]}.png"
-                await mps.upload_to_cos(media, key)
-                data = {"url": mps.cos_presigned_get("/" + key, ttl_s=86400)}
-            else:
-                data = {"url": f"{rec['base']}/v1/flux3-image/results/{image_token}"}
+
+        # MPS/COS 已移除：结果落本地 blob（24h），由原生结果代理代出。
+        await store.put_blob(f"bridge_bytes:{token}", media, ttl_s=86400)
+        data: dict[str, str] = {
+            "url": f"{rec['base']}/v1/flux3-image/results/{token}"}
 
         rec["status"] = "success"
         rec["data"] = [data]
@@ -143,9 +202,8 @@ async def _run_task(task_id: str, payload: dict) -> None:
         log.warning("async task %s failed: %s", task_id[:12], exc)
 
 
-async def native_submit(payload: dict, resolution: str,
-                        upscale_to: int | None, rec: dict) -> str:
-    """Shared submit path: uploads already resolved; 4k/8k gen at 2k."""
+async def native_submit(payload: dict, resolution: str, rec: dict) -> str:
+    """Shared submit path: uploads already resolved, always FLUX 3.1."""
     prompt = payload["prompt"]
     images = payload.get("images") or []
     boxes = parse_boxes(payload.get("boxes"))
@@ -163,8 +221,11 @@ async def native_submit(payload: dict, resolution: str,
         except Exception as exc:  # noqa: BLE001 — 单张参考失败不拖垮主任务
             log.warning("async reference #%d dropped: %s", idx, exc)
     aspect_ratio = str(payload.get("aspect_ratio") or "auto")
-    gen_resolution = ensure_resolution_capacity(
-        aspect_ratio, "2k" if upscale_to else resolution)
+    gen_resolution = ensure_resolution_capacity(aspect_ratio, resolution)
+    model = native.default_model()
+    fields = {"model": model["upstream"]}
+    if model["speed"]:
+        fields["speed"] = model["speed"]
     return await upstream.submit_generation(
         image_png=png,
         prompt=prompt,
@@ -173,6 +234,7 @@ async def native_submit(payload: dict, resolution: str,
         resolution=gen_resolution,
         mode="i2i" if images else "t2i",
         reference_images=reference_images or None,
+        extra_form_fields=fields,
     )
 
 
@@ -188,31 +250,41 @@ def register(app: FastAPI) -> None:
                                      "msg": "Field required"}]},
             )
         resolution = str(payload.get("resolution") or "1k")
-        if (resolution not in native.RESOLUTIONS
-                and resolution not in native.COMPOSITE_TIERS):
+        if resolution in ("4k", "8k"):
+            return JSONResponse(
+                status_code=422,
+                content={"detail": "resolution above 2k is no longer supported; "
+                                   "super-resolution has been removed"},
+            )
+        if resolution not in native.RESOLUTIONS:
             return JSONResponse(
                 status_code=422,
                 content={"detail": [{"loc": ["body", "resolution"],
                                      "msg": "invalid resolution"}]},
             )
-        upscale_to = (2048 * 2 if resolution == "4k"
-                      else 2048 * 4 if resolution == "8k" else None)
-        if upscale_to and not mps.configured():
+
+        refs, image_err = _canonical_image_refs(payload)
+        if image_err:
             return JSONResponse(
-                status_code=503,
-                content={"detail": "resolution 4k/8k requires MPS "
-                                   "super-resolution (not configured)"},
+                status_code=422,
+                content={"detail": [{"loc": ["body", "image"],
+                                     "msg": image_err}]},
+            )
+        if len(refs) > native.MAX_IMAGES:
+            return JSONResponse(
+                status_code=422,
+                content={"detail": [{"loc": ["body", "image"],
+                                     "msg": f"at most {native.MAX_IMAGES} images"}]},
             )
 
         # handles resolve at ACCEPT time: the background task must not depend
         # on upload-handle survival (TTL 1h, in-process).
         try:
-            images = payload.get("images")
-            refs = [images] if isinstance(images, str) else list(images or [])
             prompt, refs = await native.uploads_mod.resolve_handles_async(prompt, refs or None)
         except HTTPException:
             raise
         payload = {**payload, "prompt": prompt, "images": refs}
+        payload.pop("image", None)
 
         task_id = uuid.uuid4().hex[:24]
         if await store.zcard(_TASK_SET) >= _MAX_TASKS:
@@ -224,7 +296,7 @@ def register(app: FastAPI) -> None:
             "task_id": task_id, "credential": credential,
             "base": PUBLIC_BASE or str(request.base_url).rstrip("/"),
             "status": "queued", "resolution": resolution,
-            "upscale_to": upscale_to, "payload": payload,
+            "payload": payload,
             "created": int(time.time()), "data": [], "error": None,
             "details": None,
         }

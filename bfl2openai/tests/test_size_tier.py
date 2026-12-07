@@ -64,7 +64,7 @@ def test_generations_pixel_size_picks_tier(client, fake_job):
                     json={"prompt": "x", "size": "1024x1024"})
     assert r.status_code == 200
     assert fake_job["resolution"] == "1k"
-    assert fake_job["upscale_to"] is None
+    assert "upscale_to" not in fake_job
 
 
 def test_generations_pixel_1536_maps_to_15k(client, fake_job):
@@ -90,12 +90,12 @@ def test_generations_explicit_resolution_wins(client, fake_job):
     assert fake_job["resolution"] == "2k"
 
 
-def test_generations_huge_pixel_still_upscales(client, fake_job, monkeypatch):
-    monkeypatch.setattr(server.mps, "configured", lambda: True)
+def test_generations_huge_pixel_is_rejected(client, fake_job):
+    """MPS removed: 4096px cannot be served, so reject before generation."""
     r = client.post("/v1/images/generations",
                     json={"prompt": "x", "size": "4096x4096"})
-    assert r.status_code == 200
-    assert fake_job["upscale_to"] == 4096
+    assert r.status_code == 422
+    assert fake_job == {}
 
 
 def test_edits_pixel_size_picks_tier(client, fake_job):
@@ -115,3 +115,18 @@ def test_edits_explicit_resolution_wins(client, fake_job):
                               "resolution": "1.5k"})
     assert r.status_code == 200
     assert fake_job["resolution"] == "1.5k"
+
+
+def test_expired_result_token_returns_410_without_upstream(client, monkeypatch):
+    """产物 URL 的 blob TTL 24h；过期后不能拿 hash 去上游换一个 502。"""
+    called = {}
+
+    async def fake_fetch(*a, **kw):
+        called["fetch"] = True
+        raise AssertionError("must not hit upstream for an expired local token")
+
+    monkeypatch.setattr(server.upstream, "fetch_media", fake_fetch)
+    r = client.get("/v1/images/results/" + "a" * 32)
+    assert r.status_code == 410
+    assert "expired" in r.text
+    assert not called

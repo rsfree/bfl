@@ -33,7 +33,7 @@ from playwright.async_api import async_playwright
 from pydantic import BaseModel
 
 BASE = "https://flux-tools.bfl.ai"
-PAGE_URL = f"{BASE}/precise-editing"
+PAGE_URL = f"{BASE}/image-studio"
 POLL_INTERVAL_S = float(os.environ.get("BFL2OPENAI_EGRESS_POLL_S", "1.0"))
 #: 轮询上限必须短于调用方超时（bfl2openai 侧 180s）：否则客户先断开，
 #: 我们连"为什么失败"都送不回去（实测一笔 pending 280s 的请求就这么消失的）。
@@ -46,10 +46,12 @@ POLL_TIMEOUT_S = float(os.environ.get("BFL2OPENAI_EGRESS_POLL_TIMEOUT", "165"))
 MEDIA_TIMEOUT_S = float(os.environ.get("BFL2OPENAI_EGRESS_MEDIA_TIMEOUT", "300"))
 
 #: 生成耗时基线（秒），用于轮询节奏「先疏后密」。
-#: 来源：2026-11-16 本地实测 —— LARGE i2i 1.5k 的 poll≈27.3s（13 轮），
-#: KLEIN 768sq 的 poll≈6.4s（4 轮）。生成在 ETA 前 55% 内几乎必然是 pending，
+#: 来源：2026-11-16 / 2026-12-07 实测 —— LARGE i2i 1.5k 的 poll≈27.3s（13 轮），
+#: KLEIN 768sq 的 poll≈6.4s（4 轮）；3.1 fast 介于两者之间（先按 12s，
+#: 上线后按面板 p50 校正）。生成在 ETA 前 55% 内几乎必然是 pending，
 #: 密集轮询纯属浪费：既抬高该 IP 的 CF 请求速率，又反复唤醒冻结页面。
-POLL_ETA_S = {"flux-3-image-klein": 8.0, "flux-3-image": 28.0}
+POLL_ETA_S = {"flux-3-image-klein": 8.0, "flux-3-1-image": 12.0,
+              "flux-3-image": 28.0}
 DEFAULT_MODEL = "flux-3-image"
 DEFAULT_ETA_S = 28.0
 #: 页面池大小。默认 8。每页独立 context ⇒ 独立 socket 池 ⇒ 通常各自一个出口 IP；
@@ -183,7 +185,7 @@ _IP_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
 _breaker = {"fails": 0, "opened_until": 0.0, "trips": 0, "last_reason": ""}
 
 SUBMIT_JS = """
-async ({prompt, aspectRatio, resolution, mode, imgB64, boxes, references, refs, refMode, model}) => {
+async ({prompt, aspectRatio, resolution, mode, imgB64, boxes, references, refs, refMode, model, speed}) => {
   // 契约（2026-10-09 实测）：空 image 部件 ≠ 无 image —— 上游会回
   // 400 "A composition must not include a canvas image."。无图时必须整个省略。
   const hasImage = !!(imgB64 && imgB64.length);
@@ -193,10 +195,12 @@ async ({prompt, aspectRatio, resolution, mode, imgB64, boxes, references, refs, 
 
   const fd = new FormData();
   fd.append("mode", mode);
-  // 官网下拉里有两个模型（FLUX 3 LARGE / KLEIN，2026-11-16 实测）。
-  // 官网请求体里带 model=flux-3-image；此前我们靠上游默认值。留空即不发，
-  // 保持旧行为，仅在显式指定时才追加。
+  // 官网下拉里现在有三种模型（FLUX 3.1 / FLUX 3 / KLEIN，2026-12-07 实测）。
+  // 官方前端**每次都发 model**，默认 flux-3-1-image；适配器必须显式钉死，
+  // 不能再吃上游缺省值。留空才省略（直调/单测的旧行为）。
   if (model) fd.append("model", model);
+  // speed 只有 3.1 认（fast|quality）；3.0 / klein 不发，避免上游 400。
+  if (speed) fd.append("speed", speed);
   fd.append("prompt", prompt);
   fd.append("aspectRatio", ar);
   fd.append("resolution", resolution);
@@ -227,7 +231,7 @@ async ({prompt, aspectRatio, resolution, mode, imgB64, boxes, references, refs, 
                 single ? refIds[i] : `ref${i}.png`);
     }
   }
-  const r = await fetch("/api/flux3-image/generate", {method: "POST", body: fd});
+  const r = await fetch("/api/flux3-image/generate?source=image_studio", {method: "POST", body: fd});
   const t = await r.text();
   return {status: r.status, body: t};
 }
@@ -1339,9 +1343,11 @@ class GenReq(BaseModel):
     #: "single" -> reference(单数) 文件部件 + references(id 数组)，editing 分支
     #: 缺省 -> references(复数) 文件部件，composition 分支（现网行为）
     ref_mode: str | None = None
-    #: 上游 model 字段（"flux-3-image" / 待确认的 klein 取值）。
-    #: 留空不发，与历史行为一致。
+    #: 上游 model 字段：flux-3-1-image | flux-3-image | flux-3-image-klein。
+    #: 适配器现在显式下发，不再依赖上游缺省值。
     model: str | None = None
+    #: 3.1 专有的速度档（fast | quality）；其它模型留空。
+    speed: str | None = None
     #: 指定出口槽位（2090 pin 模式）。调用方按注册表决定用哪个槽位；
     #: 给了就必须钉死在该槽位，否则「成功算到哪个 IP 头上」会失真。
     proxy_slot: int | None = None
@@ -1482,6 +1488,7 @@ async def generate(req: GenReq):
                     "imgB64": req.image_b64, "boxes": req.boxes,
                     "references": req.references, "refs": req.refs or [],
                     "refMode": req.ref_mode, "model": req.model,
+                    "speed": req.speed,
                 }, timeout=90)
             except Exception as exc:  # noqa: BLE001
                 if not _page_dead(exc) and not _page_eval_error(exc):

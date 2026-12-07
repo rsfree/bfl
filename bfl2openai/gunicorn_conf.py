@@ -14,7 +14,7 @@ import os
 bind = "0.0.0.0:8000"
 workers = int(os.environ.get("GUNICORN_WORKERS", "6"))
 worker_class = "uvicorn.workers.UvicornWorker"
-# 生成是长请求（1k≈30s，4k 复合 2-3 分钟）：超时必须盖过最慢路径
+# 生成是长请求（1k≈30s，2k 可到 60s）：超时必须盖过最慢路径
 timeout = 300
 graceful_timeout = 90
 keepalive = 5

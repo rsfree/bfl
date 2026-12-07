@@ -39,7 +39,6 @@ from . import payload
 from . import upstream
 from . import native
 from . import bridging
-from . import upscale as mps
 from . import uploads
 from . import async_images
 from . import logring
@@ -136,19 +135,27 @@ app.include_router(panel.router)
 # 别名前缀：入口 nginx 只拦 /panel/api/，/pq/ 可直达应用
 app.include_router(panel.alt_router)
 
-MODEL_ID = os.environ.get("BFL2OPENAI_MODEL", "flux-precise-edit")
+MODEL_ID = os.environ.get("BFL2OPENAI_MODEL", "flux-3.1-image")
 API_KEY = os.environ.get("BFL2OPENAI_API_KEY", "")  # optional; empty = auth disabled
 UPSTREAM_BASE = os.environ.get("BFL2OPENAI_UPSTREAM", upstream.DEFAULT_BASE)
+#: nginx 反代下 request.base_url 是 http；产物 URL 必须用公网 https 基址。
+PUBLIC_BASE = os.environ.get("BFL2OPENAI_PUBLIC_BASE", "").rstrip("/")
 
-#: 模型别名 = 同一个上游模型的另外几个「名字」。
-#: 适配器里模型名不参与路由（真正决定模型的是 BFL2OPENAI_MODEL，上游也只有
-#: flux-tools 这一个模型），所以别名唯一的职责是「让客户端按它熟悉的叫法来调、
-#: 并且能在 /v1/models 里被发现」：fal 的 flux-3-image、kontext 系列，或网关里
-#: 给客户看的商用名。逗号（或分号）分隔，匹配大小写不敏感。
-#:
-#: `flux-3`（短名）是 new-api 渠道 39 里已经在用的写法 —— 服务端不登记它，
-#: 列表里就看不见，strict 模式下还会被判 404，所以必须与 `flux-3-image` 并列。
-DEFAULT_MODEL_ALIASES = "flux-3-image,flux-3,flux-kontext-max,flux-kontext-pro"
+#: 本服务只实现 FLUX 3.1（image-studio 端点）。所有对外模型名都兜底到它，
+#: 默认 speed=fast；只有显式的 quality 名字才走 quality。
+UPSTREAM_MODEL = os.environ.get(
+    "BFL2OPENAI_UPSTREAM_MODEL", "flux-3-1-image")
+DEFAULT_SPEED = os.environ.get("BFL2OPENAI_UPSTREAM_SPEED", "fast")
+
+#: 只换名字、不换模型。保留历史叫法，避免存量渠道 404。
+DEFAULT_MODEL_ALIASES = (
+    "flux-3.1,flux-3.1-image-quality,"
+    "flux-precise-edit,flux-3-image,flux-3,"
+    "flux-kontext-max,flux-kontext-pro,flux-3-image-klein"
+)
+
+#: 显式 quality 档的名字；其余一律 fast。
+QUALITY_MODELS = {"flux-3.1-image-quality"}
 
 
 def _env_list(name: str, default: str) -> list[str]:
@@ -165,14 +172,12 @@ def _env_list(name: str, default: str) -> list[str]:
 
 MODEL_ALIASES = _env_list("BFL2OPENAI_MODEL_ALIASES", DEFAULT_MODEL_ALIASES)
 
-#: 未登记模型名的处置。默认放行——兼容层不该因为客户端写了个本地别名就拒单
-#: （上游只有一个模型，叫什么都出同一张图）；置 1 则 404 model_not_found，
-#: 让「渠道配错了名字」当场暴露，而不是静默扣量。
+#: 未登记模型名的处置。默认放行（兜底 3.1 fast）；置 1 则 404。
 _MODEL_STRICT = os.environ.get("BFL2OPENAI_MODEL_STRICT", "") == "1"
 
 
 def model_ids() -> list[str]:
-    """对外公布的全部模型名：规范名在前，别名去重后跟。"""
+    """对外公布的全部模型名：规范名在前，历史别名去重后跟。"""
     ids = [MODEL_ID]
     seen = {MODEL_ID.lower()}
     for alias in MODEL_ALIASES:
@@ -182,29 +187,33 @@ def model_ids() -> list[str]:
     return ids
 
 
-def model_route(name: str | None) -> dict:
-    """请求里的 `model` → 路由信息（别名与规范名完全等价）。
+def model_root(mid: str) -> str | None:
+    """`/v1/models` 的 root：所有名字都是同一个 3.1 模型的别名。"""
+    return None if mid == MODEL_ID else MODEL_ID
 
-    返回 requested/resolved/alias/known/denied 五个键。`denied` 只在
-    BFL2OPENAI_MODEL_STRICT=1 且名字未登记时为真。
+
+def model_route(name: str | None) -> dict:
+    """请求里的 `model` → 路由信息（本服务只有 3.1 一个上游）。
+
+    未登记名字默认兜底到 3.1 fast；strict 模式才 404。
     """
     requested = (name or "").strip()
+    low = requested.lower()
     alias = None
-    known = not requested
-    if requested:
-        if requested.lower() == MODEL_ID.lower():
-            known = True
-        else:
-            for candidate in MODEL_ALIASES:
-                if requested.lower() == candidate.lower():
-                    alias, known = candidate, True
-                    break
+    known = not requested or low == MODEL_ID.lower()
+    if not known:
+        for candidate in MODEL_ALIASES:
+            if low == candidate.lower():
+                alias, known = candidate, True
+                break
     return {
         "requested": requested,
         "resolved": MODEL_ID,
         "alias": alias,
         "known": known,
         "denied": bool(requested) and not known and _MODEL_STRICT,
+        "upstream": UPSTREAM_MODEL,
+        "speed": "quality" if low in QUALITY_MODELS else DEFAULT_SPEED,
     }
 
 
@@ -240,8 +249,37 @@ async def check_auth(request: Request) -> None:
 # ---------------------------------------------------------------- helpers
 
 
+def _media_type(media: bytes) -> str:
+    if media[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if media[:4] == b"RIFF" and media[8:12] == b"WEBP":
+        return "image/webp"
+    return "image/png"
+
+
 def openai_error(status: int, message: str, err_type: str = "invalid_request_error") -> JSONResponse:
     return JSONResponse(status_code=status, content={"error": {"message": message, "type": err_type}})
+
+
+def over_2k_error() -> JSONResponse:
+    """本服务已移除 MPS：超过 2k 的请求无法满足。
+
+    playground 只有 768sq/1k/1.5k/2k 四档；不静默降级，也不返回 503
+    （这不是"服务不可用"，是能力边界）。422 最准确。
+    """
+    return openai_error(
+        422,
+        "FLUX 3.1 supports up to 2k; super-resolution has been removed",
+        "invalid_request_error",
+    )
+
+
+def upstream_model_fields(model: str, speed: str | None = None) -> dict[str, str]:
+    """上游表单里的模型字段。`speed` 只有 3.1 认（fast|quality）。"""
+    fields = {"model": model}
+    if speed:
+        fields["speed"] = speed
+    return fields
 
 
 #: 对外错误文案的唯一来源。上游原文**只进日志**，因为它会泄漏：
@@ -372,7 +410,7 @@ def wrap_browser_egress_error(
     """sidecar 失败 → 客户端有意义的码。
 
     历史行为：browser_egress_client 抛裸 RuntimeError，run_job 只捕
-    UpstreamError / MPSError ⇒ 冒到 ASGI 层变 500 + 21 字节空体。客户端
+    UpstreamError / 裸 RuntimeError ⇒ 冒到 ASGI 层变 500 + 21 字节空体。客户端
     拿不到原因，会把"上游暂时不可用"当"服务端崩溃"。生产 2026-10-26
     实测 50 次，其中 34 次真实原因是多图契约 400、10 次是匿名配额 429。
 
@@ -441,8 +479,8 @@ def _parse_long_side(size: str | None) -> int | None:
     return max(dims)
 
 
-#: Anonymous generation tops out at the 2k tier (long edge 2048); anything
-#: beyond is reached by generating at 2k and MPS-upscaling (x = long/2048).
+#: Anonymous generation tops out at the 2k tier (long edge 2048).
+#: MPS removed: anything beyond 2048 is rejected with 422.
 GEN_LONG_EDGE = 2048
 
 #: 审核诊断采样开关（默认关）。开时审核拒绝会记录 prompt 前 100 字符，
@@ -1078,8 +1116,9 @@ async def _run_job_impl(
     n: int,
     response_format: str,
     request: Request,
-    upscale_to: int | None = None,
     reference_images: list[tuple[bytes, str]] | None = None,
+    upstream_model: str = UPSTREAM_MODEL,
+    speed: str | None = DEFAULT_SPEED,
 ) -> JSONResponse:
     # 墙钟预算从进入生成实现就开始计时（含 n>1 的并发分支）。
     deadline = time.monotonic() + _JOB_BUDGET_S
@@ -1133,7 +1172,7 @@ async def _run_job_impl(
 
     async def one() -> dict[str, str]:
         gen_resolution = bridging.ensure_resolution_capacity(
-            aspect_ratio, "2k" if upscale_to else resolution)
+            aspect_ratio, resolution)
         browser_media: bytes | None = None
         if _BROWSER_PRIMARY and browser_egress_client.configured():
             # 直连浏览器出口：跳过 curl_cffi（当前恒 403，且代理重试链要
@@ -1154,6 +1193,7 @@ async def _run_job_impl(
                 boxes_json=json.dumps(boxes) if boxes else None,
                 refs=[b for b, _ in fit_refs],
                 ref_mode="single" if single_branch else None,
+                model=upstream_model, speed=speed,
                 deadline=deadline)
             image_token = poll_token
         else:
@@ -1167,6 +1207,8 @@ async def _run_job_impl(
                     mode=mode,
                     base_url=UPSTREAM_BASE,
                     reference_images=reference_images or None,
+                    extra_form_fields=upstream_model_fields(
+                        upstream_model, speed),
                 )
                 log.info("submitted pollToken=%s… (resolution=%s)",
                          poll_token[:10], gen_resolution)
@@ -1190,41 +1232,23 @@ async def _run_job_impl(
                     boxes_json=json.dumps(boxes) if boxes else None,
                     refs=[b for b, _ in fit_refs],
                     ref_mode="single" if single_branch else None,
+                    model=upstream_model, speed=speed,
                     deadline=deadline)
                 image_token = poll_token
             else:
                 image_token = await upstream.wait_for_result(
                     poll_token, UPSTREAM_BASE)
                 log.info("ready imageToken=%s…", image_token[:10])
-        if upscale_to:
-            # Automatic super-resolution for >2k asks: the generated image
-            # rides through our COS -- MPS's own fetcher gets 429'd by the
-            # playground edge (measured), so the URL input path is not used.
-            media = browser_media if browser_media is not None \
-                else await upstream.fetch_media(image_token, UPSTREAM_BASE)
-            object_key = f"upscale/{poll_token[:16]}.png"
-            await mps.upload_to_cos(media, object_key)
-            percent = max(1.0, min(10.0, upscale_to / GEN_LONG_EDGE))
-            task_id = await mps.submit_cos(object_key, percent=percent)
-            log.info("upscale task=%s percent=%.2f", task_id[:12], percent)
-            sign_url = await mps.wait_done(task_id)
-            if response_format == "url":
-                return {"url": sign_url}  # managed-storage link, ~1h validity
-            upscaled = await upstream.fetch_url(sign_url)
-            return {"b64_json": base64.b64encode(upscaled).decode()}
-        if response_format == "url":
-            # 与异步门同策略：产物转存 COS 出 24h 预签名链。官方 media
-            # token 分钟级过期，代理链接也随 token 一起死。
-            if mps.configured():
-                media = browser_media if browser_media is not None \
-                    else await upstream.fetch_media(image_token, UPSTREAM_BASE)
-                key = f"results/{image_token[:16]}.png"
-                await mps.upload_to_cos(media, key)
-                return {"url": mps.cos_presigned_get("/" + key, ttl_s=86400)}
-            base = str(request.base_url).rstrip("/")
-            return {"url": f"{base}/v1/images/results/{image_token}"}
         media = browser_media if browser_media is not None \
             else await upstream.fetch_media(image_token, UPSTREAM_BASE)
+        if response_format == "url":
+            # MPS 已移除，也没有 COS：产物落本地 blob（24h），由
+            # /v1/images/results/{token} 代出。上游 media token 分钟级过期，
+            # 不能把上游链接直接交给调用方。
+            token = hashlib.sha256(image_token.encode()).hexdigest()[:32]
+            await store.put_blob(f"result:{token}", media, ttl_s=86400)
+            base = PUBLIC_BASE or str(request.base_url).rstrip("/")
+            return {"url": f"{base}/v1/images/results/{token}"}
         return {"b64_json": base64.b64encode(media).decode()}
 
     try:
@@ -1260,10 +1284,6 @@ async def _run_job_impl(
         log.warning("run_job browser egress error (status=%s): %s",
                     exc.status, str(exc)[:300])
         return wrap_browser_egress_error(exc)
-    except mps.MPSError as exc:
-        log.warning("run_job mps error: %s", str(exc)[:300])
-        return openai_error(502, "super-resolution failed",
-                            "api_error")
 
     return JSONResponse(
         {
@@ -1288,13 +1308,15 @@ async def run_job(
     n: int,
     response_format: str,
     request: Request,
-    upscale_to: int | None = None,
     reference_images: list[tuple[bytes, str]] | None = None,
+    upstream_model: str = UPSTREAM_MODEL,
+    speed: str | None = DEFAULT_SPEED,
 ) -> JSONResponse:
     """幂等包装：同参数请求在窗口内只真正生成一次。
 
     指纹只取「影响出图结果」的参数，不含 request —— 同一个 prompt 从不同
-    连接打进来（客户端重试）必须命中同一笔。
+    连接打进来（客户端重试）必须命中同一笔。模型与 speed 进指纹，避免
+    同一 prompt 在 fast/quality 之间串单。
     """
     fp = job_fingerprint(
         image_png=image_png or b"",
@@ -1305,8 +1327,9 @@ async def run_job(
         mode=mode,
         n=n,
         response_format=response_format,
-        upscale_to=upscale_to or 0,
         reference_images=[[b, nm] for b, nm in (reference_images or [])],
+        upstream_model=upstream_model,
+        speed=speed or "",
     )
     return await _idem_run(
         fp,
@@ -1320,8 +1343,9 @@ async def run_job(
             n=n,
             response_format=response_format,
             request=request,
-            upscale_to=upscale_to,
             reference_images=reference_images,
+            upstream_model=upstream_model,
+            speed=speed,
         ),
         weight=max(1, min(n, 4)),
     )
@@ -1364,7 +1388,7 @@ async def list_models(request: Request):
         "object": "list",
         "data": [
             {"id": mid, "object": "model", "owned_by": "bfl2openai",
-             **({} if mid == MODEL_ID else {"root": MODEL_ID})}
+             **({"root": root} if (root := model_root(mid)) else {})}
             for mid in model_ids()
         ],
     }
@@ -1432,22 +1456,17 @@ async def images_edits(
 
     ratio = aspect_ratio or size_to_aspect_ratio(size)
     # >2k asks run the composite: generate at the 2k ceiling, then
-    # MPS-upscale. Two spellings arrive here: size "4096x4096" (long edge
-    # beyond 2048) or the native resolution tier 4k/8k -- same treatment.
+    # MPS removed. Two spellings arrive here: size "4096x4096" (long edge
+    # beyond 2048) or resolution 4k/8k -- both rejected before submission.
     long_side = _parse_long_side(size)
     # size 的像素写法决定档位（OpenAI 客户端按 size 预期输出像素，实测
     # "1024x1024" 曾在默认 1.5k 档拿到 1536^2）；比例写法不受影响，
     # 显式 resolution 永远优先。
     resolution = resolution or tier_for_long_edge(long_side) or "1.5k"
-    upscale_to = long_side if long_side and long_side > GEN_LONG_EDGE else None
-    if not upscale_to and resolution in ("4k", "8k"):
-        upscale_to = GEN_LONG_EDGE * 2 if resolution == "4k" else GEN_LONG_EDGE * 4
-    if upscale_to and not mps.configured():
-        return openai_error(
-            503,
-            "an output beyond 2k requires MPS super-resolution "
-            "(MPS_SECRET_ID / MPS_SECRET_KEY not configured)",
-        )
+    oversize = long_side if long_side and long_side > GEN_LONG_EDGE else None
+    if oversize or resolution in ("4k", "8k"):
+        # MPS 已移除：超过 2k 无法满足，提交前 422。
+        return over_2k_error()
     if reference_images and box_list:
         # composition 是整图语义：第一张参考图被整体编辑，逐区域 boxes
         # 在上游无处落地（真发过去也是 400）。明确拒绝好过返回一张
@@ -1466,8 +1485,9 @@ async def images_edits(
         n=max(1, min(n, 4)),
         response_format=response_format or "b64_json",
         request=request,
-        upscale_to=upscale_to,
         reference_images=reference_images or None,
+        upstream_model=route["upstream"],
+        speed=route["speed"],
     )
     return stamp_model(resp, route)
 
@@ -1524,15 +1544,10 @@ async def images_generations(
     # size 像素写法决定档位（同 edits）；比例写法/未给 size 落默认档。
     resolution = str(payload.get("resolution") or "") \
         or tier_for_long_edge(long_side) or "1.5k"
-    upscale_to = long_side if long_side and long_side > GEN_LONG_EDGE else None
-    if not upscale_to and resolution in ("4k", "8k"):
-        upscale_to = GEN_LONG_EDGE * 2 if resolution == "4k" else GEN_LONG_EDGE * 4
-    if upscale_to and not mps.configured():
-        return openai_error(
-            503,
-            "an output beyond 2k requires MPS super-resolution "
-            "(MPS_SECRET_ID / MPS_SECRET_KEY not configured)",
-        )
+    oversize = long_side if long_side and long_side > GEN_LONG_EDGE else None
+    if oversize or resolution in ("4k", "8k"):
+        # MPS 已移除：超过 2k 无法满足，提交前 422。
+        return over_2k_error()
     resp = await run_job(
         image_png=image_png,
         prompt=prompt,
@@ -1543,23 +1558,35 @@ async def images_generations(
         n=max(1, min(n, 4)),
         response_format=response_format,
         request=request,
-        upscale_to=upscale_to,
         reference_images=reference_images or None,
+        upstream_model=route["upstream"],
+        speed=route["speed"],
     )
     return stamp_model(resp, route)
 
 
 @app.get("/v1/images/results/{image_token}")
 async def image_result(image_token: str, request: Request):
-    await check_auth(request)
+    # 能力 URL：token 是 sha256(上游 imageToken) 前 32 hex，本身即凭证。
+    # 不能校验 API key —— 客户端拿 response_format=url 的链接去下载时不会
+    # 再带 Authorization（原生 /v1/flux3-image 结果端点同理）。
+    blob = await store.get_blob(f"result:{image_token}")
+    if blob:
+        return Response(content=blob, media_type=_media_type(blob))
+    if re.fullmatch(r"[0-9a-f]{32}", image_token):
+        # 本服务的产物 token：blob TTL 24h，过期后上游 token 也早失效，
+        # 再拿它去上游只会得到误导性的 502。
+        return openai_error(410, "result expired or not found")
     try:
         media = await upstream.fetch_media(image_token, UPSTREAM_BASE)
     except UpstreamError as exc:
         return wrap_upstream_error(exc)
-    return Response(content=media, media_type="image/png")
+    return Response(content=media, media_type=_media_type(media))
 
 
 # Native `/v1/flux-3-image` must use the same 2090 slot pool as this module's
 # own doors: the plain sidecar client has no lease, no n403 accounting and no
 # 403/429 rotation. Injected at import time (native -> server would be a cycle).
 native.set_browser_generate(_browser_generate)
+# 原生端点也走同一条 3.1 路由（显式发 model/speed）。
+native.set_default_model(UPSTREAM_MODEL, DEFAULT_SPEED)

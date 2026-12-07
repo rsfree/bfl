@@ -14,7 +14,7 @@ analysis/bfl_openapi.json):
                        <=4 MP with reference images; set together and
                        override resolution + aspect_ratio (openapi 2026-10-22)
     aspect_ratio       default "auto"
-    resolution         enum 768sq | 1k | 1.5k | 2k | 4k, default "1k"
+    resolution         enum 768sq | 1k | 1.5k | 2k, default "1k"
     safety_tolerance   int 0..4 (default 2)      -- accepted, dropped
     grounding          bool (default true)       -- accepted, dropped
     version            "latest"                  -- accepted, dropped
@@ -38,7 +38,7 @@ the one path that reaches the playground's own region channel (per-region
 instructions instead of prompt text).
 
 Verified against the playground upstream (2026-10-09): tiers 768sq=768^2,
-1k=1024^2, 1.5k=1536^2, 2k=2048^2; `4k` is refused anonymously with
+1k=1024^2, 1.5k=1536^2, 2k=2048^2; `4k` is refused anonymously and
 403 "4K resolution is available to BFL accounts only." Tiers other than
 1.5k were measured through this adapter's own submit path (i2i, 256px input,
 aspect auto).
@@ -72,7 +72,6 @@ from PIL import Image
 
 from . import store
 from . import upstream
-from . import upscale as mps
 from . import bridging
 from . import browser_egress_client
 from . import payload as payload_mod
@@ -102,16 +101,27 @@ def _upstream_502(exc: object) -> JSONResponse:
 PUBLIC_BASE = os.environ.get("BFL2OPENAI_PUBLIC_BASE", "").rstrip("/")
 
 NATIVE_API_KEY = os.environ.get("BFL_NATIVE_API_KEY", "")  # optional enforcement
-RESOLUTIONS = ("768sq", "1k", "1.5k", "2k", "4k")
+RESOLUTIONS = ("768sq", "1k", "1.5k", "2k")
 MAX_IMAGES = 10
 
-#: Adapter extensions beyond the official spec: anonymous generation tops out
-#: at 2k (4k is refused upstream without an account), so 4k/8k run as a
-#: composite -- generate at 2k, then MPS super-resolution x2 / x4. Keyed by
-#: poll token; advanced by get_result calls (client-driven state machine).
-COMPOSITE_TIERS = {"4k": 2.0, "8k": 4.0}
-# composite 态外置（store）：多 worker 下受理与轮询可能落在不同进程
-_COMP_TTL = 3600
+#: 原生端点使用的上游模型（server.py 启动时注入）。本服务只跑 FLUX 3.1，
+#: 匿名上限 2k；MPS 已移除，超过 2k 的请求在提交前 422。
+_DEFAULT_MODEL = {"upstream": "flux-3-1-image", "speed": "fast"}
+
+
+def set_default_model(upstream: str, speed: str | None = None) -> None:
+    _DEFAULT_MODEL.update(upstream=upstream, speed=speed)
+
+
+def default_model() -> dict:
+    return dict(_DEFAULT_MODEL)
+
+
+def _model_fields() -> dict[str, str]:
+    fields = {"model": _DEFAULT_MODEL["upstream"]}
+    if _DEFAULT_MODEL["speed"]:
+        fields["speed"] = _DEFAULT_MODEL["speed"]
+    return fields
 
 #: 原生端点的「异步桥」：submit 立刻回 id，生成在后台任务里跑浏览器出口
 #: sidecar，get_result 读任务状态。上游 2026-10-26 起封 curl_cffi 指纹，
@@ -119,7 +129,7 @@ _COMP_TTL = 3600
 #: sidecar 不在（本地开发）才回落原有直连路径。
 _BRIDGE_TTL_RUNNING = 1800
 _BRIDGE_TTL_DONE = 3600
-#: 墓碑：状态过期后仍能由 id 解析出产物链接。必须与 COS 预签名 TTL
+#: 墓碑：状态过期后仍能由 id 解析出产物链接。必须与 blob TTL
 #: (86400) 对齐——bridge:{id} 只活 1h，而图能活 24h，中间的 23h 里
 #: 用 id 查图会掉进 get_result 的上游兜底分支（把我们的 uuid 当上游
 #: pollToken 打过去）→ 上游 400 → 502（2026-10-27 实测复现）。
@@ -185,24 +195,132 @@ async def _reference_png(ref: str) -> bytes:
     return _png_bytes(raw, ref[:60])
 
 
+MAX_BOXES = 32
+
+#: official FLUX 3.1 enums (openapi 2026-12-07)
+OFFICIAL_ASPECT_RATIOS = frozenset({
+    "21:9", "2:1", "16:9", "3:2", "7:5", "4:3", "5:4", "1:1",
+    "4:5", "3:4", "5:7", "2:3", "9:16", "1:2", "9:21",
+    "match_first_image", "auto",
+})
+#: official resolution -> (playground tier, exact target when it has pixel meaning)
+OFFICIAL_RESOLUTION_TIERS = {
+    "1MP": ("1k", None), "1k": ("1k", None), "auto": ("1k", None),
+    "2MP": ("2k", None), "2k": ("2k", None),
+    "hd": ("1k", (1280, 720)), "fhd": ("2k", (1920, 1080)),
+    # legacy adapter tiers stay accepted for the old /v1/flux-3-image clients
+    "768sq": ("768sq", None), "1.5k": ("1.5k", None),
+}
+OFFICIAL_RESOLUTION_UNSUPPORTED = frozenset({
+    "4MP", "8MP", "12MP", "16MP", "4k", "8k", "qhd", "uhd",
+})
+
+
+def _image_size(media: bytes) -> tuple[int, int] | None:
+    try:
+        with Image.open(io.BytesIO(media)) as im:
+            return im.size
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _official_resolution(value: object, first_size: tuple[int, int] | None
+                         ) -> tuple[str | None, tuple[int, int] | None, str | None]:
+    """Map an official 3.1 `resolution` onto the anonymous playground tiers.
+
+    Anything above 2k is a capability boundary of this deployment, not a
+    parameter error — return an explicit message so callers can downgrade.
+    """
+    raw = str(value or "auto")
+    if raw in OFFICIAL_RESOLUTION_UNSUPPORTED:
+        return None, None, (f"resolution {raw} exceeds the 2k anonymous "
+                            "upstream ceiling")
+    if raw == "match_first_image":
+        if first_size is None:
+            return None, None, "resolution match_first_image requires images"
+        if max(first_size) > MAX_LONG_EDGE:
+            return None, None, (f"first image long edge {max(first_size)} "
+                                "exceeds the 2k anonymous upstream ceiling")
+        tier, _ = _tier_for_exact(*first_size)
+        return tier, first_size, None
+    mapped = OFFICIAL_RESOLUTION_TIERS.get(raw)
+    if mapped is None:
+        return None, None, "resolution must be one of " + ", ".join(
+            sorted(set(OFFICIAL_RESOLUTION_TIERS)
+                   | OFFICIAL_RESOLUTION_UNSUPPORTED
+                   | {"match_first_image"}))
+    return mapped[0], mapped[1], None
+
+
+def _encode_media(media: bytes, fmt: str | None) -> bytes:
+    """Honour official output_format locally (upstream has no such knob)."""
+    if fmt not in ("jpeg", "png"):
+        return media
+    try:
+        im = Image.open(io.BytesIO(media))
+        im.load()
+    except Exception as exc:  # noqa: BLE001 - never fail a paid generation here
+        log.warning("output_format=%s skipped (undecodable): %s", fmt, exc)
+        return media
+    buf = io.BytesIO()
+    if fmt == "jpeg":
+        if im.mode not in ("RGB", "L"):
+            im = im.convert("RGB")
+        im.save(buf, format="JPEG", quality=95)
+    else:
+        if im.mode not in ("RGB", "RGBA", "L"):
+            im = im.convert("RGB")
+        im.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _media_type(media: bytes) -> str:
+    if media[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if media[:4] == b"RIFF" and media[8:12] == b"WEBP":
+        return "image/webp"
+    return "image/png"
+
+
 def _boxes_native(rows) -> list[dict]:
-    """Official 0..1000 boxes -> the playground's normalized region form."""
+    """Official 3.1 boxes -> the playground's normalized region form.
+
+    Official 3.1 uses normalized [y_min, x_min, y_max, x_max]; the legacy
+    adapter contract used 0..1000 [x1, y1, x2, y2]. Both keep working: values
+    outside 0..1 are treated as the legacy 0..1000 form.
+    """
+    if not isinstance(rows, list):
+        raise ValueError("bounding_boxes must be an array")
+    if len(rows) > MAX_BOXES:
+        raise ValueError(f"at most {MAX_BOXES} bounding_boxes")
     out = []
     for item in rows:
-        bbox = item.get("bbox") if isinstance(item, dict) else None
+        if not isinstance(item, dict):
+            raise ValueError("each bounding_boxes entry must be an object")
+        if item.get("from") is not None or item.get("src_bbox") is not None:
+            raise ValueError(
+                "bounding_boxes from/src_bbox (reference-object edits) are not "
+                "supported by this upstream; use prompt + tgt_bbox instead")
+        bbox = item.get("bbox") if item.get("bbox") is not None else item.get("tgt_bbox")
         if not isinstance(bbox, list) or len(bbox) != 4:
-            raise ValueError("each bounding_boxes entry needs bbox:[x1,y1,x2,y2]")
-        x1, y1, x2, y2 = (float(v) for v in bbox)
+            raise ValueError("each bounding_boxes entry needs bbox:[4 numbers]")
+        vals = [float(v) for v in bbox]
+        if max(abs(v) for v in vals) > 1.0:
+            # legacy 0..1000, x1,y1,x2,y2
+            x1, y1, x2, y2 = (v / 1000.0 for v in vals)
+        else:
+            # official 3.1, normalized y_min,x_min,y_max,x_max
+            y1, x1, y2, x2 = vals
         out.append(
             {
                 "id": item.get("id") or upstream.new_box_id(),
                 "box": {
-                    "x": min(1.0, max(0.0, x1 / 1000.0)),
-                    "y": min(1.0, max(0.0, y1 / 1000.0)),
-                    "w": min(1.0, max(0.0, (x2 - x1) / 1000.0)),
-                    "h": min(1.0, max(0.0, (y2 - y1) / 1000.0)),
+                    "x": round(min(1.0, max(0.0, x1)), 4),
+                    "y": round(min(1.0, max(0.0, y1)), 4),
+                    "w": round(min(1.0, max(0.0, x2 - x1)), 4),
+                    "h": round(min(1.0, max(0.0, y2 - y1)), 4),
                 },
-                "instruction": str(item.get("desc", "")),
+                "instruction": str(item.get("desc") or ""),
                 "source": "user",
             }
         )
@@ -223,13 +341,15 @@ def _boxes_native(rows) -> list[dict]:
 #: That keeps the API contract ("you get the pixels you asked for") without
 #: inventing an upstream knob that does not exist. Sizes the tier already
 #: produces bit-for-bit (2048x2048 on 2k) skip the re-encode entirely.
-EXACT_MIN_SIDE = 256
+EXACT_MIN_SIDE = 177          # official 3.1: 0.25MP area, within 8:1
+EXACT_MIN_PIXELS = 250_000
 EXACT_MAX_SIDE = 6256
 EXACT_MAX_PIXELS = 16_822_272
 EXACT_MAX_PIXELS_REFS = 4_194_304
 
 #: Long-edge ceiling of each anonymous tier (square-equivalent).
 _TIER_EDGES = (("768sq", 768), ("1k", 1024), ("1.5k", 1536), ("2k", 2048))
+MAX_LONG_EDGE = _TIER_EDGES[-1][1]
 
 
 #: Slot-aware generator injected by server.py at import time (it owns the
@@ -284,6 +404,12 @@ def _parse_exact_size(payload: dict, has_refs: bool) -> tuple[int, int] | None:
             raise _SizeError(
                 field,
                 f"{field} must be between {EXACT_MIN_SIDE} and {EXACT_MAX_SIDE}")
+    if width * height < EXACT_MIN_PIXELS:
+        raise _SizeError(
+            "width",
+            f"width x height must be at least {EXACT_MIN_PIXELS} pixels")
+    if max(width, height) / min(width, height) > 8:
+        raise _SizeError("width", "width / height must be within 8:1")
     budget = EXACT_MAX_PIXELS_REFS if has_refs else EXACT_MAX_PIXELS
     if width * height > budget:
         suffix = " with reference images" if has_refs else ""
@@ -299,13 +425,13 @@ def _aspect_for_size(width: int, height: int) -> str:
 
 
 def _tier_for_exact(width: int, height: int) -> tuple[str, int | None]:
-    """Smallest tier covering the requested long edge; composite beyond 2k."""
+    """Smallest tier covering the requested long edge (<= 2k)."""
     edge = max(width, height)
     for name, cap in _TIER_EDGES:
         if edge <= cap:
             return name, None
-    # Beyond the anonymous 2k ceiling: generate at 2k, then MPS x2/x4.
-    return ("4k", 2) if edge <= 3840 else ("8k", 4)
+    # 调用方已在提交前拦掉 >2048；这里只作兜底，不再有 MPS 复合。
+    return "2k", None
 
 
 def _fit_exact(media: bytes, width: int, height: int) -> bytes:
@@ -345,61 +471,14 @@ def _fit_exact(media: bytes, width: int, height: int) -> bytes:
     return buf.getvalue()
 
 
-def _fetch_url_bytes(url: str, timeout: float = 120.0) -> bytes:
-    """Blocking download for COS signed URLs (call via asyncio.to_thread)."""
-    import urllib.request
-
-    with urllib.request.urlopen(url, timeout=timeout) as r:
-        return r.read()
-
-
-async def _bridge_upscale(token: str, media: bytes, magnify: int,
-                          target_size: tuple[int, int] | None = None,
-                          ) -> tuple[bytes | None, str]:
-    """4k/8k 复合的超分段：CI 同步优先，MPS 异步任务兜底（同 _composite_step）。"""
-    # COMPOSITE_TIERS 的值是 float（2.0 / 4.0），直接拼进 URL 会变成
-    # `magnify=2.0`，数据万象判 InvalidArgument "param magnify invalid"
-    # ⇒ CI 同步超分 100% 失败，每次都退化到慢得多的 MPS 异步任务
-    # （2026-10-27 生产日志实测）。server._composite_step 有 int()，
-    # 桥这条路径漏了。
-    magnify = int(magnify)
-    ikey = f"upscale/{token[:16]}.png"
-    await mps.upload_to_cos(media, ikey)
-    try:
-        up = await mps.ci_super_resolve_cos(ikey, magnify=magnify, data=media)
-        if target_size:
-            # CI 输出被裁到精确尺寸后一律是 PNG，key 必须跟着变。
-            up = await asyncio.to_thread(_fit_exact, up, *target_size)
-            okey = f"results/{token[:16]}-{target_size[0]}x{target_size[1]}.png"
-        else:
-            # CI 输出格式跟随输入（超预算的 2k 输入必被压成 JPEG），key 必须
-            # 与内容一致，否则 COS 按扩展名回 image/png 而体是 JPEG。
-            okey = f"results/{token[:16]}.{mps.image_ext(up)}"
-        await mps.upload_to_cos(up, okey)
-        return up, mps.cos_presigned_get("/" + okey, ttl_s=86400)
-    except mps.MPSError as exc:
-        log.warning("bridge CI upscale failed, MPS task fallback: %s", exc)
-    task_id = await mps.submit_cos(ikey, percent=float(magnify))
-    url = await mps.wait_done(task_id)
-    if target_size:
-        # 异步 MPS 只回 COS 链接；精确尺寸必须落地成本地字节再转存。
-        try:
-            raw = await asyncio.to_thread(_fetch_url_bytes, url)
-        except Exception as exc:  # noqa: BLE001 - 保留可用的放大结果
-            log.warning("exact-size fit skipped for MPS url: %s", exc)
-            return None, url
-        fitted = await asyncio.to_thread(_fit_exact, raw, *target_size)
-        okey = f"results/{token[:16]}-{target_size[0]}x{target_size[1]}.png"
-        await mps.upload_to_cos(fitted, okey)
-        return fitted, mps.cos_presigned_get("/" + okey, ttl_s=86400)
-    return None, url
-
-
 async def _bridge_run(token: str, image_png: bytes, prompt: str, boxes: list[dict],
                       aspect_ratio: str, resolution: str, mode: str,
                       reference_images: list[tuple[bytes, str]] | None,
-                      magnify: int | None, proxy_sample: str,
-                      target_size: tuple[int, int] | None = None) -> None:
+                      proxy_sample: str,
+                      target_size: tuple[int, int] | None = None,
+                      upstream_model: str | None = None,
+                      speed: str | None = None,
+                      output_format: str | None = None) -> None:
     """后台跑 sidecar 生成，终态写进 bridge:{token}（get_result 消费）。
 
     多图归一化与 server.run_job 一致：canvas 与 references 互斥（上游
@@ -424,22 +503,18 @@ async def _bridge_run(token: str, image_png: bytes, prompt: str, boxes: list[dic
             image_png=fit_main, prompt=prompt, aspect_ratio=aspect_ratio,
             resolution=gen_resolution, mode=mode,
             boxes_json=json.dumps(boxes) if boxes else None,
-            refs=fit_refs)
+            refs=fit_refs,
+            model=upstream_model or _DEFAULT_MODEL["upstream"],
+            speed=speed if speed is not None else _DEFAULT_MODEL["speed"])
         sample: str | None = None
-        if magnify:
-            media, sample = await _bridge_upscale(token, media, magnify,
-                                                  target_size)
-        if target_size and media is not None and sample is None:
+        if target_size:
             media = await asyncio.to_thread(_fit_exact, media, *target_size)
-        if sample is None:
-            if mps.configured():
-                okey = f"results/{token[:16]}.png"
-                await mps.upload_to_cos(media, okey)
-                sample = mps.cos_presigned_get("/" + okey, ttl_s=86400)
-            else:
-                # 无 COS：字节暂存 store，代理端点按 token 取
-                await store.put_blob(f"bridge_bytes:{token}", media, ttl_s=3600)
-                sample = proxy_sample
+        if output_format:
+            media = await asyncio.to_thread(_encode_media, media, output_format)
+        # MPS/COS 已移除：产物统一落本地 blob（24h），由
+        # /v1/flux3-image/results/{token} 代出。
+        await store.put_blob(f"bridge_bytes:{token}", media, ttl_s=86400)
+        sample = proxy_sample
         await store.put(key, {"status": "ready", "sample": sample},
                         ttl_s=_BRIDGE_TTL_DONE)
         await store.put(f"bridge_done:{token}", {"sample": sample},
@@ -464,8 +539,15 @@ async def _bridge_run(token: str, image_png: bytes, prompt: str, boxes: list[dic
 
 def register(app: FastAPI) -> None:
     @app.post("/v1/flux-3-image")
+    @app.post("/v1/flux-3.1-image")      # official FLUX 3.1 path
+    @app.post("/v1/flux-3-1-image")      # hyphen spelling used by some SDKs
     async def flux_3_image(request: Request, payload: dict):
         _check_x_key(request)
+        # Official 3.1 defaults (mode=quality, output_format=jpeg) apply on the
+        # official paths; the legacy /v1/flux-3-image keeps this deployment's
+        # fast default for existing channels.
+        official_path = request.url.path in ("/v1/flux-3.1-image",
+                                             "/v1/flux-3-1-image")
         prompt = payload.get("prompt")
         if not isinstance(prompt, str) or not prompt.strip():
             return JSONResponse(
@@ -473,6 +555,76 @@ def register(app: FastAPI) -> None:
                 content={"detail": [{"loc": ["body", "prompt"],
                                      "msg": "Field required"}]},
             )
+        # ---- official FLUX 3.1 fields that the playground upstream lacks ----
+        # Everything the upstream cannot honour is rejected explicitly instead
+        # of being silently dropped (image-adapter invariant 2).
+        mode = payload.get("mode")
+        if mode is not None and mode not in ("fast", "quality"):
+            return JSONResponse(
+                status_code=422,
+                content={"detail": [{"loc": ["body", "mode"],
+                                     "msg": "mode must be fast or quality"}]},
+            )
+        safety = payload.get("safety_tolerance", 2)
+        if safety is not None:
+            if isinstance(safety, bool) or not isinstance(safety, int) \
+                    or not 0 <= safety <= 6:
+                return JSONResponse(
+                    status_code=422,
+                    content={"detail": [{"loc": ["body", "safety_tolerance"],
+                                         "msg": "must be an integer in [0, 6]"}]},
+                )
+            if safety != 2:
+                return JSONResponse(
+                    status_code=422,
+                    content={"detail": [{"loc": ["body", "safety_tolerance"],
+                                         "msg": "safety_tolerance is not supported "
+                                                "by this upstream; omit it or use 2"}]},
+                )
+        grounding = payload.get("grounding", "off")
+        if grounding not in ("off", "auto", "force"):
+            return JSONResponse(
+                status_code=422,
+                content={"detail": [{"loc": ["body", "grounding"],
+                                     "msg": "grounding must be off, auto or force"}]},
+            )
+        if grounding != "off":
+            return JSONResponse(
+                status_code=422,
+                content={"detail": [{"loc": ["body", "grounding"],
+                                     "msg": "grounding is not supported by this "
+                                            "upstream; use off"}]},
+            )
+        output_format = payload.get("output_format")
+        if output_format is None and official_path:
+            output_format = "jpeg"
+        if output_format is not None and output_format not in ("jpeg", "png"):
+            return JSONResponse(
+                status_code=422,
+                content={"detail": [{"loc": ["body", "output_format"],
+                                     "msg": "output_format must be jpeg or png"}]},
+            )
+        if payload.get("webhook_url") or payload.get("webhook_secret"):
+            return JSONResponse(
+                status_code=422,
+                content={"detail": [{"loc": ["body", "webhook_url"],
+                                     "msg": "webhooks are not supported; poll "
+                                            "polling_url instead"}]},
+            )
+        if payload.get("version") not in (None, "latest"):
+            return JSONResponse(
+                status_code=422,
+                content={"detail": [{"loc": ["body", "version"],
+                                     "msg": "only version=latest is supported"}]},
+            )
+        mask = payload.get("mask")
+        if mask is not None and (not isinstance(mask, str) or not mask.strip()):
+            return JSONResponse(
+                status_code=422,
+                content={"detail": [{"loc": ["body", "mask"],
+                                     "msg": "mask must be a non-empty string"}]},
+            )
+
         images = payload.get("images")
         if images is None:
             refs = []
@@ -509,59 +661,65 @@ def register(app: FastAPI) -> None:
                                             f"(uploads included)"}]},
             )
 
-        # width/height (official contract since 2026-10-22) override
-        # resolution and aspect_ratio. Validate AFTER upload handles so the
-        # 4 MP reference budget counts every image that will ride upstream.
-        try:
-            target_size = _parse_exact_size(payload, has_refs=bool(refs))
-        except _SizeError as exc:
-            return JSONResponse(
-                status_code=422,
-                content={"detail": [{"loc": ["body", exc.field],
-                                     "msg": exc.message}]},
-            )
-        if target_size:
-            aspect_ratio = _aspect_for_size(*target_size)
-            resolution, magnify = _tier_for_exact(*target_size)
-            if magnify and not mps.configured():
-                # Same guard as resolution 4k/8k: reject before any generation.
-                return JSONResponse(
-                    status_code=503,
-                    content={"detail":
-                             f"exact size {target_size[0]}x{target_size[1]} "
-                             "exceeds the 2k anonymous ceiling and requires MPS "
-                             "super-resolution (MPS_SECRET_ID / "
-                             "MPS_SECRET_KEY not configured)"},
-                )
-        else:
-            resolution = payload.get("resolution") or "1k"
-            if resolution not in RESOLUTIONS and resolution not in COMPOSITE_TIERS:
+        # Preflight size/resolution errors before downloading any image: a
+        # 4k request with a bad reference should say "4k", not "undecodable".
+        raw_res = payload.get("resolution")
+        if raw_res is not None and str(raw_res) not in ("auto", "match_first_image"):
+            if str(raw_res) in OFFICIAL_RESOLUTION_UNSUPPORTED:
                 return JSONResponse(
                     status_code=422,
                     content={"detail": [{"loc": ["body", "resolution"],
-                                         "msg": f"must be one of {sorted(set(RESOLUTIONS) | set(COMPOSITE_TIERS))}"}]},
+                                         "msg": f"resolution {raw_res} exceeds the "
+                                                f"{MAX_LONG_EDGE}px anonymous ceiling"}]},
                 )
-            if resolution in COMPOSITE_TIERS and not mps.configured():
-                # Guard BEFORE any reference processing or submission: 4k/8k
-                # are composites (2k generation + MPS x2/x4); without MPS they
-                # would otherwise spend a generation and fail afterwards.
+            if str(raw_res) not in OFFICIAL_RESOLUTION_TIERS:
                 return JSONResponse(
-                    status_code=503,
-                    content={"detail":
-                             "resolution 4k/8k requires MPS super-resolution "
-                             "(MPS_SECRET_ID / MPS_SECRET_KEY not configured)"},
+                    status_code=422,
+                    content={"detail": [{"loc": ["body", "resolution"],
+                                         "msg": "resolution must be one of "
+                                                + ", ".join(sorted(
+                                                    set(OFFICIAL_RESOLUTION_TIERS)
+                                                    | OFFICIAL_RESOLUTION_UNSUPPORTED
+                                                    | {"match_first_image"}))}]},
                 )
-            magnify = COMPOSITE_TIERS.get(resolution)
-            aspect_ratio = str(payload.get("aspect_ratio") or "auto")
+        if payload.get("width") is not None or payload.get("height") is not None:
+            try:
+                pre_size = _parse_exact_size(payload, has_refs=bool(refs))
+            except _SizeError as exc:
+                return JSONResponse(
+                    status_code=422,
+                    content={"detail": [{"loc": ["body", exc.field],
+                                         "msg": exc.message}]},
+                )
+            if pre_size and max(pre_size) > MAX_LONG_EDGE:
+                return JSONResponse(
+                    status_code=422,
+                    content={"detail": [{"loc": ["body", "width"],
+                                         "msg": f"long edge {max(pre_size)} exceeds "
+                                                f"the anonymous {MAX_LONG_EDGE}px ceiling"}]},
+                )
 
-        boxes_raw = payload.get("bounding_boxes")
-        try:
-            boxes = _boxes_native(boxes_raw) if boxes_raw else []
-        except ValueError as exc:
+        if mask is not None:
+            if not refs:
+                return JSONResponse(
+                    status_code=422,
+                    content={"detail": [{"loc": ["body", "mask"],
+                                         "msg": "mask requires images"}]},
+                )
+            if len(refs) > 9:
+                return JSONResponse(
+                    status_code=422,
+                    content={"detail": [{"loc": ["body", "images"],
+                                         "msg": "with mask, images takes at most 9"}]},
+                )
+            # The playground endpoint exposes painted regions as normalized
+            # boxes, not a pixel mask. Rejecting is honest; a bbox would edit
+            # pixels the caller asked to keep.
             return JSONResponse(
                 status_code=422,
-                content={"detail": [{"loc": ["body", "bounding_boxes"],
-                                     "msg": str(exc)}]},
+                content={"detail": [{"loc": ["body", "mask"],
+                                     "msg": "mask is not supported by this "
+                                            "upstream; use bounding_boxes"}]},
             )
 
         try:
@@ -587,6 +745,75 @@ def register(app: FastAPI) -> None:
             except (ValueError, OSError, upstream.UpstreamError) as exc:
                 log.warning("reference #%d dropped (fetch failed): %s", idx, exc)
 
+        first_size = _image_size(png) if png else None
+
+        # width/height override resolution/aspect_ratio (official 3.1).
+        try:
+            target_size = _parse_exact_size(payload, has_refs=bool(refs))
+        except _SizeError as exc:
+            return JSONResponse(
+                status_code=422,
+                content={"detail": [{"loc": ["body", exc.field],
+                                     "msg": exc.message}]},
+            )
+        if target_size:
+            if max(target_size) > MAX_LONG_EDGE:
+                return JSONResponse(
+                    status_code=422,
+                    content={"detail": [{"loc": ["body", "width"],
+                                         "msg": f"long edge {max(target_size)} exceeds "
+                                                f"the anonymous {MAX_LONG_EDGE}px ceiling"}]},
+                )
+            resolution, _ = _tier_for_exact(*target_size)
+            aspect_ratio = _aspect_for_size(*target_size)
+        else:
+            resolution, fixed_size, err = _official_resolution(
+                payload.get("resolution"), first_size)
+            if err:
+                return JSONResponse(
+                    status_code=422,
+                    content={"detail": [{"loc": ["body", "resolution"],
+                                         "msg": err}]},
+                )
+            if fixed_size:
+                target_size = fixed_size
+                if max(target_size) > MAX_LONG_EDGE:
+                    return JSONResponse(
+                        status_code=422,
+                        content={"detail": [{"loc": ["body", "resolution"],
+                                             "msg": f"{max(target_size)}px exceeds the "
+                                                    f"anonymous {MAX_LONG_EDGE}px ceiling"}]},
+                    )
+                resolution, _ = _tier_for_exact(*target_size)
+                aspect_ratio = _aspect_for_size(*target_size)
+            else:
+                aspect_ratio = str(payload.get("aspect_ratio") or "auto")
+                if aspect_ratio == "match_first_image":
+                    if first_size is None:
+                        return JSONResponse(
+                            status_code=422,
+                            content={"detail": [{"loc": ["body", "aspect_ratio"],
+                                                 "msg": "match_first_image requires images"}]},
+                        )
+                    aspect_ratio = _aspect_for_size(*first_size)
+                elif aspect_ratio not in OFFICIAL_ASPECT_RATIOS:
+                    return JSONResponse(
+                        status_code=422,
+                        content={"detail": [{"loc": ["body", "aspect_ratio"],
+                                             "msg": "must be one of "
+                                                    + ", ".join(sorted(OFFICIAL_ASPECT_RATIOS))}]},
+                    )
+
+        boxes_raw = payload.get("bounding_boxes")
+        try:
+            boxes = _boxes_native(boxes_raw) if boxes_raw else []
+        except ValueError as exc:
+            return JSONResponse(
+                status_code=422,
+                content={"detail": [{"loc": ["body", "bounding_boxes"],
+                                     "msg": str(exc)}]},
+            )
+
         if browser_egress_client.configured():
             # 异步桥：受理即回 id，生成在后台跑 sidecar（上游封 curl_cffi
             # 指纹后，直连 submit 恒 403 => 502；桥让原生方言恢复可用）。
@@ -598,12 +825,14 @@ def register(app: FastAPI) -> None:
             task = asyncio.create_task(_bridge_run(
                 token, png or b"", prompt, boxes,
                 aspect_ratio,
-                "2k" if resolution in COMPOSITE_TIERS else resolution,
+                resolution,
                 "i2i" if png else "t2i",
                 reference_images or None,
-                magnify,
                 f"{proxy_base}/v1/flux3-image/results/{token}",
-                target_size))
+                target_size,
+                _DEFAULT_MODEL["upstream"],
+                mode or ("quality" if official_path else _DEFAULT_MODEL["speed"]),
+                output_format))
             _BRIDGE_TASKS.add(task)
             task.add_done_callback(_BRIDGE_TASKS.discard)
             # 🔴 必须用 PUBLIC_BASE：nginx 反代下 request.base_url 是 http，
@@ -616,57 +845,33 @@ def register(app: FastAPI) -> None:
                     "polling_url": f"{base}/v1/get_result?id={token}",
                     "cost": None,
                     "input_mp": None,
+                    "output_mp": None,
                 }
             )
         try:
-            if png:
-                # 4k/8k composite: generate at the 2k anonymous ceiling, then
-                # upscale x2/x4 via MPS (see COMPOSITE_TIERS). The MPS guard
-                # ran above, before anything was spent.
-                gen_resolution = "2k" if resolution in COMPOSITE_TIERS else resolution
-                poll_token = await upstream.submit_generation(
-                    image_png=png,
-                    prompt=prompt,
-                    boxes=boxes,
-                    aspect_ratio=aspect_ratio,
-                    resolution=gen_resolution,
-                    mode="i2i",
-                    reference_images=reference_images or None,
-                )
-                if resolution in COMPOSITE_TIERS:
-                    await store.put(f"comp:{poll_token}", {
-                        "phase": "gen", "target": resolution,
-                        "target_size": list(target_size) if target_size else None,
-                    }, ttl_s=_COMP_TTL)
-                elif target_size:
-                    # No sidecar: the tier output is persisted in get_result,
-                    # which is where the exact-size fit happens.
-                    await store.put(f"exact:{poll_token}",
-                                    {"w": target_size[0], "h": target_size[1]},
-                                    ttl_s=_COMP_TTL)
-            else:
-                # text-to-image: verified 2026-10-09 (mode t2i, no image part,
-                # explicit aspect ratio -- "auto" is canvas-only semantics).
-                # 4k/8k 复合同 i2i：2k 生成 + MPS 超分。上游 2026-10-14 起对
-                # 匿名直出 4k 报 403 "4K resolution is available to BFL
-                # accounts only"，t2i 分支此前漏降档已补（full_matrix 抓到）。
-                poll_token = await upstream.submit_generation(
-                    image_png=b"",
-                    prompt=prompt,
-                    boxes=boxes,
-                    aspect_ratio=aspect_ratio,
-                    resolution="2k" if resolution in COMPOSITE_TIERS else resolution,
-                    mode="t2i",
-                )
-                if resolution in COMPOSITE_TIERS:
-                    await store.put(f"comp:{poll_token}", {
-                        "phase": "gen", "target": resolution,
-                        "target_size": list(target_size) if target_size else None,
-                    }, ttl_s=_COMP_TTL)
-                elif target_size:
-                    await store.put(f"exact:{poll_token}",
-                                    {"w": target_size[0], "h": target_size[1]},
-                                    ttl_s=_COMP_TTL)
+            # 直连兜底（sidecar 不在时）：同一套 3.1 参数。
+            fields = _model_fields()
+            if mode:
+                fields["speed"] = mode
+            elif official_path:
+                fields["speed"] = "quality"
+            poll_token = await upstream.submit_generation(
+                image_png=png or b"",
+                prompt=prompt,
+                boxes=boxes,
+                aspect_ratio=aspect_ratio,
+                resolution=resolution,
+                mode="i2i" if png else "t2i",
+                reference_images=reference_images or None,
+                extra_form_fields=fields,
+            )
+            meta: dict = {}
+            if target_size:
+                meta.update(w=target_size[0], h=target_size[1])
+            if output_format:
+                meta["fmt"] = output_format
+            if meta:
+                await store.put(f"exact:{poll_token}", meta, ttl_s=3600)
         except upstream.UpstreamError as exc:
             return _upstream_502(exc.message)
 
@@ -677,6 +882,7 @@ def register(app: FastAPI) -> None:
                 "polling_url": f"{base}/v1/get_result?id={poll_token}",
                 "cost": None,
                 "input_mp": None,
+                "output_mp": None,
             }
         )
 
@@ -690,15 +896,13 @@ def register(app: FastAPI) -> None:
         #
         # 安全模型：id 本身就是凭证。桥路径为 uuid4 hex（128 bit 不可枚举），
         # 直连路径为上游 pollToken（高熵）。且产物端点
-        # /v1/flux3-image/results/{token} 与 COS 预签名 sample 本来就不鉴权，
+        # /v1/flux3-image/results/{token} 本来就不鉴权，
         # 在这里加 x-key 保护不了任何资源，只会挡住状态查询。
         # 真正需要保护的「创建生成任务」仍由 /v1/flux-3-image 的 x-key 兜住。
         # 三个状态键一次 MGET：高频轮询（客户端每 2-3s 一次）下把每轮
         # 3 次 Redis RTT 压到 1 次。桥路径全程零上游请求，状态只在 Redis。
-        composite, bridge, tomb = await store.mget(
-            [f"comp:{id}", f"bridge:{id}", f"bridge_done:{id}"])
-        if composite:
-            return await _composite_step(request, id, composite)
+        bridge, tomb = await store.mget(
+            [f"bridge:{id}", f"bridge_done:{id}"])
 
         # 异步桥任务：生成跑在 sidecar 后台任务里，这里只读状态（零上游请求）
         if bridge:
@@ -718,7 +922,7 @@ def register(app: FastAPI) -> None:
                 out["status"] = "Generating"
             return JSONResponse(out)
 
-        # 墓碑：状态记录已过期，但产物还在 COS（24h）。没有这个分支，
+        # 墓碑：状态记录已过期，但产物还在本地 blob（24h）。没有这个分支，
         # 1h-24h 之间的查询会掉到最下面的上游兜底，把我们的 uuid 当成
         # 上游 pollToken 发一次真实请求，然后 502。
         if tomb:
@@ -755,36 +959,27 @@ def register(app: FastAPI) -> None:
         if status == "ready":
             out["status"] = "Ready"
             # 产物持久化：playground media token 分钟级过期，代理链接会随之
-            # 失效；COS 凭证在 ⇒ 首次 Ready 时转存并回 24h 预签名链（幂等，
-            # persisted_url 缓存在 state 里）。无凭证时退回代理链接。
+            # 失效。MPS/COS 已移除 ⇒ 首次 Ready 时把字节落本地 blob（24h），
+            # 由 /v1/flux3-image/results/{token} 代出。
             if not state.get("persisted_url"):
-                # 直连路径的精确尺寸：提交时记了 exact:{pollToken}，首次
-                # Ready 转存前再裁切，桥路径已在 _bridge_run 内完成同一件事。
+                media = await upstream.fetch_media(state["imageToken"])
                 exact = await store.get(f"exact:{id}")
-                if mps.configured():
-                    media = await upstream.fetch_media(state["imageToken"])
-                    if exact:
+                if exact:
+                    if exact.get("w") and exact.get("h"):
                         media = await asyncio.to_thread(
                             _fit_exact, media, int(exact["w"]), int(exact["h"]))
-                    key = f"results/{state['imageToken'][:16]}.png"
-                    log.info("persist plain ready token=%s %d bytes",
-                             state["imageToken"][:16], len(media))
-                    await mps.upload_to_cos(media, key)
-                    state["persisted_url"] = mps.cos_presigned_get(
-                        "/" + key, ttl_s=86400)
-                else:
-                    if exact:
-                        media = await upstream.fetch_media(state["imageToken"])
+                    if exact.get("fmt"):
                         media = await asyncio.to_thread(
-                            _fit_exact, media, int(exact["w"]), int(exact["h"]))
-                        await store.put_blob(
-                            f"bridge_bytes:{state['imageToken']}", media,
-                            ttl_s=3600)
-                    # PUBLIC_BASE 优先：nginx 后面 request.base_url 会是 http，
-                    # 交给调用方一个 http 链接会在 :80 吃 301（矩阵测试实测）。
-                    base = PUBLIC_BASE or str(request.base_url).rstrip("/")
-                    state["persisted_url"] = (
-                        f"{base}/v1/flux3-image/results/{state['imageToken']}")
+                            _encode_media, media, exact["fmt"])
+                await store.put_blob(
+                    f"bridge_bytes:{state['imageToken']}", media, ttl_s=86400)
+                # PUBLIC_BASE 优先：nginx 后面 request.base_url 会是 http，
+                # 交给调用方一个 http 链接会在 :80 吃 301（矩阵测试实测）。
+                base = PUBLIC_BASE or str(request.base_url).rstrip("/")
+                state["persisted_url"] = (
+                    f"{base}/v1/flux3-image/results/{state['imageToken']}")
+                # 回写缓存：否则每次轮询都会重新下载上游 media（token 未过期前）。
+                await store.put(cache_key, state, ttl_s=120)
             out["result"] = {"sample": state["persisted_url"]}
         elif status == "error":
             out["status"] = "Error"
@@ -793,121 +988,20 @@ def register(app: FastAPI) -> None:
             out["status"] = "Pending"
         return JSONResponse(out)
 
-    async def _composite_step(request: Request, token: str, composite: dict):
-        """One client-driven step of a generate+upscale composite (4k/8k)."""
-        base = str(request.base_url).rstrip("/")
-        out = {"id": token, "progress": None, "details": None, "preview": None}
-
-        if composite["phase"] == "gen":
-            try:
-                state = await upstream.poll_once(token)
-            except upstream.UpstreamError as exc:
-                return _upstream_502(exc.message)
-            if state.get("status") == "error":
-                await store.drop(f"comp:{token}")
-                out["status"] = "Error"
-                out["details"] = {"error": state.get("error") or "unknown"}
-                return JSONResponse(out)
-            if state.get("status") != "ready":
-                out["status"] = "Pending"
-                return JSONResponse(out)
-            if not mps.configured():
-                await store.drop(f"comp:{token}")
-                out["status"] = "Error"
-                out["details"] = {"error": "MPS not configured for 4k/8k composite"}
-                return JSONResponse(out)
-            # MPS cannot fetch the playground media URL itself (its fetcher
-            # gets 429'd by the edge, measured on a real task), so the image
-            # rides through our COS: download, upload, CosInputInfo.
-            try:
-                media = await upstream.fetch_media(state["imageToken"])
-                log.info("composite gen ready token=%s target=%s media=%d bytes",
-                         token[:16], composite["target"], len(media))
-                key = f"upscale/{token[:16]}.png"
-                magnify = int(COMPOSITE_TIERS[composite["target"]])
-                # 数据万象同步超分优先（秒级直返，实测 2026-10-15）；
-                # MPS 异步任务兜底（其队列曾 pending 40min+）。
-                try:
-                    up_bytes = await mps.ci_super_resolve_cos(
-                        key, magnify=magnify, data=media)
-                    target = composite.get("target_size")
-                    if target:
-                        up_bytes = await asyncio.to_thread(
-                            _fit_exact, up_bytes, *target)
-                        out_key = (f"results/{token[:16]}"
-                                   f"-{target[0]}x{target[1]}.png")
-                    else:
-                        out_key = f"results/{token[:16]}.{mps.image_ext(up_bytes)}"
-                    await mps.upload_to_cos(up_bytes, out_key)
-                    await store.drop(f"comp:{token}")
-                    log.info("composite done (CI sync) token=%s %d bytes",
-                             token[:16], len(up_bytes))
-                    out["status"] = "Ready"
-                    out["result"] = {"sample": mps.cos_presigned_get(
-                        "/" + out_key, ttl_s=86400)}
-                    return JSONResponse(out)
-                except mps.MPSError as exc:
-                    log.warning("CI sync failed, falling back to MPS task: %s", exc)
-                task_id = await mps.submit_cos(key, percent=COMPOSITE_TIERS[composite["target"]])
-                log.info("composite MPS task=%s percent=%.1f", task_id[:16],
-                         COMPOSITE_TIERS[composite["target"]])
-            except (mps.MPSError, RuntimeError, upstream.UpstreamError) as exc:
-                await store.drop(f"comp:{token}")
-                out["status"] = "Error"
-                out["details"] = {"error": f"upscale submit failed: {exc}"}
-                return JSONResponse(out)
-            composite.update(phase="upscale", upscale_task=task_id)
-            await store.put(f"comp:{token}", composite, ttl_s=_COMP_TTL)  # 🔴 必须落库
-            out["status"] = "Generating"
-            out["details"] = {"stage": "upscale"}
-            return JSONResponse(out)
-
-        # phase == "upscale": one MPS query per client poll.
-        try:
-            state = await mps.query(composite["upscale_task"])
-        except mps.MPSError as exc:
-            await store.drop(f"comp:{token}")
-            out["status"] = "Error"
-            out["details"] = {"error": str(exc)}
-            return JSONResponse(out)
-        if state["state"] == "pending":
-            out["status"] = "Generating"
-            out["details"] = {"stage": "upscale"}
-            return JSONResponse(out)
-        await store.drop(f"comp:{token}")
-        if state["state"] == "error":
-            out["status"] = "Error"
-            out["details"] = {"error": state["error"]}
-            return JSONResponse(out)
-        log.info("composite done token=%s url=%s", token[:16], state["url"][:70])
-        sample = state["url"]
-        target = composite.get("target_size")
-        if target:
-            # 异步 MPS 只回 COS 链接；精确尺寸必须落地成本地字节再转存。
-            try:
-                raw = await asyncio.to_thread(_fetch_url_bytes, sample)
-                fitted = await asyncio.to_thread(_fit_exact, raw, *target)
-                out_key = f"results/{token[:16]}-{target[0]}x{target[1]}.png"
-                await mps.upload_to_cos(fitted, out_key)
-                sample = mps.cos_presigned_get("/" + out_key, ttl_s=86400)
-            except Exception as exc:  # noqa: BLE001 - 保留可用的放大结果
-                log.warning("exact-size fit skipped for composite url: %s", exc)
-        out["status"] = "Ready"
-        out["result"] = {"sample": sample}
-        return JSONResponse(out)
-
     @app.get("/v1/flux3-image/results/{image_token}")
     async def native_sample(image_token: str):
         blob = await store.get_blob(f"bridge_bytes:{image_token}")
         if blob:
-            return Response(content=blob, media_type="image/png")
+            return Response(content=blob, media_type=_media_type(blob))
+        if re.fullmatch(r"[0-9a-f]{32}", image_token):
+            # 本服务的 bridge uuid：blob TTL 24h，过期后它不可能是上游 token。
+            return JSONResponse(status_code=410,
+                                content={"detail": "result expired or not found"})
         try:
             media = await upstream.fetch_media(image_token)
         except upstream.UpstreamError as exc:
             return _upstream_502(exc.message)
-        return Response(content=media, media_type="image/png")
+        return Response(content=media, media_type=_media_type(media))
 
-    # NOTE: deliberately no standalone /upscale endpoint. Super-resolution is
-    # never a separate product here: any request that asks for more than the
-    # 2k anonymous ceiling (resolution 4k/8k on this door, size >2048 on the
-    # OpenAI doors) transparently runs generate-then-upscale in one flow.
+    # NOTE: no standalone upscale endpoint. MPS was removed on 2026-12-07;
+    # requests above the 2k ceiling are rejected with 422 at submit time.

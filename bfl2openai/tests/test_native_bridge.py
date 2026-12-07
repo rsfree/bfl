@@ -47,13 +47,8 @@ def client():
 
 @pytest.fixture()
 def bridge(monkeypatch):
-    """sidecar 在线 + generate 假实现；返回捕获到的调用参数。
-
-    mps 显式关掉：本机 shell 常带 TENCENT_* 环境变量，会把无 COS 的
-    代理样张分支悄悄变成 COS 分支，测试就不确定了。
-    """
+    """sidecar 在线 + generate 假实现；返回捕获到的调用参数。"""
     monkeypatch.setattr(bec, "configured", lambda: True)
-    monkeypatch.setattr(native.mps, "configured", lambda: False)
     calls: dict = {}
 
     async def fake_generate(**kwargs):
@@ -121,44 +116,9 @@ def test_bridge_error_surfaces_in_poll(client, monkeypatch):
     assert "breaker" in body["details"]["error"]
 
 
-def test_bridge_composite_4k_runs_upscale(client, bridge, monkeypatch):
-    monkeypatch.setattr(native.mps, "configured", lambda: True)
-
-    async def fake_up(key, magnify, data):
-        assert magnify == 2
-        return _PNG
-
-    uploaded: list[str] = []
-
-    async def fake_upload(data, key):
-        uploaded.append(key)
-
-    monkeypatch.setattr(native.mps, "ci_super_resolve_cos", fake_up)
-    monkeypatch.setattr(native.mps, "upload_to_cos", fake_upload)
-    monkeypatch.setattr(native.mps, "cos_presigned_get",
-                        lambda path, ttl_s=3600: f"https://cos.test{path}")
-
+def test_bridge_4k_is_rejected(client, bridge):
+    """MPS removed: 4k must be rejected at submit time (no bridge task)."""
     r = client.post("/v1/flux-3-image",
                     json={"prompt": "x", "resolution": "4k"})
-    assert r.status_code == 200
-    body = _poll(client, r.json()["id"])
-    assert body["status"] == "Ready", body
-    assert body["result"]["sample"].startswith("https://cos.test/results/")
-    # 复合：先按 2k 匿名上限生成，再超分 x2
-    assert bridge["resolution"] == "2k"
-
-
-def test_direct_path_still_works_without_sidecar(client, monkeypatch):
-    """sidecar 不在（本地开发）：保持原直连路径，提交行为不变。"""
-    monkeypatch.setattr(bec, "configured", lambda: False)
-    submitted: dict = {}
-
-    async def fake_submit(**kwargs):
-        submitted.update(kwargs)
-        return "tok123"
-
-    monkeypatch.setattr(native.upstream, "submit_generation", fake_submit)
-    r = client.post("/v1/flux-3-image", json={"prompt": "x", "resolution": "1k"})
-    assert r.status_code == 200
-    assert r.json()["id"] == "tok123"
-    assert submitted["mode"] == "t2i"
+    assert r.status_code == 422
+    assert bridge == {}
