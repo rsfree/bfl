@@ -282,6 +282,37 @@ def _media_type(media: bytes) -> str:
     return "image/png"
 
 
+def _mask_bitmap(mask_png: bytes, size: tuple[int, int]) -> Image.Image:
+    """Official mask -> L bitmap at the canvas size (white=editable)."""
+    im = Image.open(io.BytesIO(mask_png)).convert("L")
+    if im.size != size:
+        im = im.resize(size, Image.BILINEAR)
+    return im
+
+
+def _mask_empty(mask: Image.Image) -> bool:
+    return mask.getextrema()[1] == 0
+
+
+def _composite_mask(gen_bytes: bytes, canvas_bytes: bytes,
+                    mask_png: bytes) -> bytes:
+    """i2i + paste-back: outside mask keeps the canvas pixel-exactly.
+
+    Official semantics: white (255) = edited, black (0) = images[0] verbatim,
+    gray = linear blend. Output MUST be PNG; JPEG would re-encode the locked
+    pixels.
+    """
+    src = Image.open(io.BytesIO(canvas_bytes)).convert("RGBA")
+    gen = Image.open(io.BytesIO(gen_bytes)).convert("RGBA")
+    if gen.size != src.size:
+        gen = gen.resize(src.size, Image.LANCZOS)
+    mask = _mask_bitmap(mask_png, src.size)
+    out = Image.composite(gen, src, mask)
+    buf = io.BytesIO()
+    out.save(buf, format="PNG")
+    return buf.getvalue()
+
+
 def _boxes_native(rows) -> list[dict]:
     """Official 3.1 boxes -> the playground's normalized region form.
 
@@ -478,7 +509,9 @@ async def _bridge_run(token: str, image_png: bytes, prompt: str, boxes: list[dic
                       target_size: tuple[int, int] | None = None,
                       upstream_model: str | None = None,
                       speed: str | None = None,
-                      output_format: str | None = None) -> None:
+                      output_format: str | None = None,
+                      mask_png: bytes | None = None,
+                      ref_mode: str | None = None) -> None:
     """后台跑 sidecar 生成，终态写进 bridge:{token}（get_result 消费）。
 
     多图归一化与 server.run_job 一致：canvas 与 references 互斥（上游
@@ -486,7 +519,7 @@ async def _bridge_run(token: str, image_png: bytes, prompt: str, boxes: list[dic
     """
     key = f"bridge:{token}"
     try:
-        if reference_images and image_png:
+        if reference_images and image_png and ref_mode != "single":
             reference_images = [(image_png, "canvas.png"), *reference_images]
             image_png = b""
             mode = "t2i"
@@ -504,11 +537,15 @@ async def _bridge_run(token: str, image_png: bytes, prompt: str, boxes: list[dic
             resolution=gen_resolution, mode=mode,
             boxes_json=json.dumps(boxes) if boxes else None,
             refs=fit_refs,
+            ref_mode=ref_mode,
             model=upstream_model or _DEFAULT_MODEL["upstream"],
             speed=speed if speed is not None else _DEFAULT_MODEL["speed"])
         sample: str | None = None
         if target_size:
             media = await asyncio.to_thread(_fit_exact, media, *target_size)
+        if mask_png is not None and image_png:
+            media = await asyncio.to_thread(
+                _composite_mask, media, image_png, mask_png)
         if output_format:
             media = await asyncio.to_thread(_encode_media, media, output_format)
         # MPS/COS 已移除：产物统一落本地 blob（24h），由
@@ -595,7 +632,8 @@ def register(app: FastAPI) -> None:
                                      "msg": "grounding is not supported by this "
                                             "upstream; use off"}]},
             )
-        output_format = payload.get("output_format")
+        explicit_format = payload.get("output_format")
+        output_format = explicit_format
         if output_format is None and official_path:
             output_format = "jpeg"
         if output_format is not None and output_format not in ("jpeg", "png"):
@@ -712,15 +750,16 @@ def register(app: FastAPI) -> None:
                     content={"detail": [{"loc": ["body", "images"],
                                          "msg": "with mask, images takes at most 9"}]},
                 )
-            # The playground endpoint exposes painted regions as normalized
-            # boxes, not a pixel mask. Rejecting is honest; a bbox would edit
-            # pixels the caller asked to keep.
-            return JSONResponse(
-                status_code=422,
-                content={"detail": [{"loc": ["body", "mask"],
-                                     "msg": "mask is not supported by this "
-                                            "upstream; use bounding_boxes"}]},
-            )
+            if explicit_format == "jpeg":
+                return JSONResponse(
+                    status_code=422,
+                    content={"detail": [{"loc": ["body", "output_format"],
+                                         "msg": "mask requires output_format=png; "
+                                                "JPEG would re-encode the locked pixels"}]},
+                )
+            # 仿真路径：上游只认 boxes，没有像素 mask 旋钮。生成后按 mask
+            # 回贴，保证 mask 外像素与 images[0] 完全相等。
+            output_format = "png"
 
         try:
             png = await _reference_png(refs[0]) if refs else None
@@ -747,62 +786,124 @@ def register(app: FastAPI) -> None:
 
         first_size = _image_size(png) if png else None
 
-        # width/height override resolution/aspect_ratio (official 3.1).
-        try:
-            target_size = _parse_exact_size(payload, has_refs=bool(refs))
-        except _SizeError as exc:
-            return JSONResponse(
-                status_code=422,
-                content={"detail": [{"loc": ["body", exc.field],
-                                     "msg": exc.message}]},
-            )
-        if target_size:
+        mask_png: bytes | None = None
+        if mask is not None:
+            try:
+                mask_png = await _reference_png(mask)
+            except (ValueError, OSError, upstream.UpstreamError) as exc:
+                return JSONResponse(
+                    status_code=422,
+                    content={"detail": [{"loc": ["body", "mask"],
+                                         "msg": str(exc)}]},
+                )
+            if first_size is None:
+                return JSONResponse(
+                    status_code=422,
+                    content={"detail": [{"loc": ["body", "mask"],
+                                         "msg": "mask requires images"}]},
+                )
+            if _mask_empty(_mask_bitmap(mask_png, first_size)):
+                return JSONResponse(
+                    status_code=422,
+                    content={"detail": [{"loc": ["body", "mask"],
+                                         "msg": "mask selects no pixels"}]},
+                )
+            if payload.get("width") is not None or payload.get("height") is not None:
+                try:
+                    requested = _parse_exact_size(payload, has_refs=bool(refs))
+                except _SizeError as exc:
+                    return JSONResponse(
+                        status_code=422,
+                        content={"detail": [{"loc": ["body", exc.field],
+                                             "msg": exc.message}]},
+                    )
+                if requested != first_size:
+                    return JSONResponse(
+                        status_code=422,
+                        content={"detail": [{"loc": ["body", "width"],
+                                             "msg": "with mask, width/height must equal "
+                                                    f"images[0] ({first_size[0]}x{first_size[1]})"}]},
+                    )
+            if payload.get("resolution") not in (None, "auto", "match_first_image"):
+                return JSONResponse(
+                    status_code=422,
+                    content={"detail": [{"loc": ["body", "resolution"],
+                                         "msg": "with mask, resolution must be "
+                                                "match_first_image or auto"}]},
+                )
+            if payload.get("aspect_ratio") not in (None, "auto", "match_first_image"):
+                return JSONResponse(
+                    status_code=422,
+                    content={"detail": [{"loc": ["body", "aspect_ratio"],
+                                         "msg": "with mask, aspect_ratio must be "
+                                                "match_first_image or auto"}]},
+                )
+            target_size = first_size
             if max(target_size) > MAX_LONG_EDGE:
                 return JSONResponse(
                     status_code=422,
-                    content={"detail": [{"loc": ["body", "width"],
-                                         "msg": f"long edge {max(target_size)} exceeds "
-                                                f"the anonymous {MAX_LONG_EDGE}px ceiling"}]},
+                    content={"detail": [{"loc": ["body", "mask"],
+                                         "msg": f"images[0] long edge {max(target_size)} "
+                                                f"exceeds the anonymous {MAX_LONG_EDGE}px ceiling"}]},
                 )
             resolution, _ = _tier_for_exact(*target_size)
             aspect_ratio = _aspect_for_size(*target_size)
         else:
-            resolution, fixed_size, err = _official_resolution(
-                payload.get("resolution"), first_size)
-            if err:
+            try:
+                target_size = _parse_exact_size(payload, has_refs=bool(refs))
+            except _SizeError as exc:
                 return JSONResponse(
                     status_code=422,
-                    content={"detail": [{"loc": ["body", "resolution"],
-                                         "msg": err}]},
+                    content={"detail": [{"loc": ["body", exc.field],
+                                         "msg": exc.message}]},
                 )
-            if fixed_size:
-                target_size = fixed_size
+            if target_size:
                 if max(target_size) > MAX_LONG_EDGE:
                     return JSONResponse(
                         status_code=422,
-                        content={"detail": [{"loc": ["body", "resolution"],
-                                             "msg": f"{max(target_size)}px exceeds the "
-                                                    f"anonymous {MAX_LONG_EDGE}px ceiling"}]},
+                        content={"detail": [{"loc": ["body", "width"],
+                                             "msg": f"long edge {max(target_size)} exceeds "
+                                                    f"the anonymous {MAX_LONG_EDGE}px ceiling"}]},
                     )
                 resolution, _ = _tier_for_exact(*target_size)
                 aspect_ratio = _aspect_for_size(*target_size)
             else:
-                aspect_ratio = str(payload.get("aspect_ratio") or "auto")
-                if aspect_ratio == "match_first_image":
-                    if first_size is None:
+                resolution, fixed_size, err = _official_resolution(
+                    payload.get("resolution"), first_size)
+                if err:
+                    return JSONResponse(
+                        status_code=422,
+                        content={"detail": [{"loc": ["body", "resolution"],
+                                             "msg": err}]},
+                    )
+                if fixed_size:
+                    target_size = fixed_size
+                    if max(target_size) > MAX_LONG_EDGE:
+                        return JSONResponse(
+                            status_code=422,
+                            content={"detail": [{"loc": ["body", "resolution"],
+                                                 "msg": f"{max(target_size)}px exceeds the "
+                                                        f"anonymous {MAX_LONG_EDGE}px ceiling"}]},
+                        )
+                    resolution, _ = _tier_for_exact(*target_size)
+                    aspect_ratio = _aspect_for_size(*target_size)
+                else:
+                    aspect_ratio = str(payload.get("aspect_ratio") or "auto")
+                    if aspect_ratio == "match_first_image":
+                        if first_size is None:
+                            return JSONResponse(
+                                status_code=422,
+                                content={"detail": [{"loc": ["body", "aspect_ratio"],
+                                                     "msg": "match_first_image requires images"}]},
+                            )
+                        aspect_ratio = _aspect_for_size(*first_size)
+                    elif aspect_ratio not in OFFICIAL_ASPECT_RATIOS:
                         return JSONResponse(
                             status_code=422,
                             content={"detail": [{"loc": ["body", "aspect_ratio"],
-                                                 "msg": "match_first_image requires images"}]},
+                                                 "msg": "must be one of "
+                                                        + ", ".join(sorted(OFFICIAL_ASPECT_RATIOS))}]},
                         )
-                    aspect_ratio = _aspect_for_size(*first_size)
-                elif aspect_ratio not in OFFICIAL_ASPECT_RATIOS:
-                    return JSONResponse(
-                        status_code=422,
-                        content={"detail": [{"loc": ["body", "aspect_ratio"],
-                                             "msg": "must be one of "
-                                                    + ", ".join(sorted(OFFICIAL_ASPECT_RATIOS))}]},
-                    )
 
         boxes_raw = payload.get("bounding_boxes")
         try:
@@ -832,7 +933,9 @@ def register(app: FastAPI) -> None:
                 target_size,
                 _DEFAULT_MODEL["upstream"],
                 mode or ("quality" if official_path else _DEFAULT_MODEL["speed"]),
-                output_format))
+                output_format,
+                mask_png=mask_png,
+                ref_mode="single" if mask_png else None))
             _BRIDGE_TASKS.add(task)
             task.add_done_callback(_BRIDGE_TASKS.discard)
             # 🔴 必须用 PUBLIC_BASE：nginx 反代下 request.base_url 是 http，
@@ -870,6 +973,10 @@ def register(app: FastAPI) -> None:
                 meta.update(w=target_size[0], h=target_size[1])
             if output_format:
                 meta["fmt"] = output_format
+            if mask_png is not None and png:
+                meta["mask"] = True
+                await store.put_blob(f"mask:{poll_token}", mask_png, ttl_s=3600)
+                await store.put_blob(f"canvas:{poll_token}", png, ttl_s=3600)
             if meta:
                 await store.put(f"exact:{poll_token}", meta, ttl_s=3600)
         except upstream.UpstreamError as exc:
@@ -968,6 +1075,12 @@ def register(app: FastAPI) -> None:
                     if exact.get("w") and exact.get("h"):
                         media = await asyncio.to_thread(
                             _fit_exact, media, int(exact["w"]), int(exact["h"]))
+                    if exact.get("mask"):
+                        mask_blob = await store.get_blob(f"mask:{id}")
+                        canvas_blob = await store.get_blob(f"canvas:{id}")
+                        if mask_blob and canvas_blob:
+                            media = await asyncio.to_thread(
+                                _composite_mask, media, canvas_blob, mask_blob)
                     if exact.get("fmt"):
                         media = await asyncio.to_thread(
                             _encode_media, media, exact["fmt"])

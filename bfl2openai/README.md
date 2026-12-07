@@ -83,7 +83,10 @@ POST /v1/flux-3.1-image      官方 FLUX 3.1 JSON（/v1/flux-3-1-image 同义；
                              /v1/flux-3-image 为历史别名）：
   prompt*                    string
   images                     string | string[]，URL/base64，≤10（带 mask ≤9）
-  mask                       **422**：Playground 上游只认 boxes，不做伪 bbox
+  mask                       string：仿真 i2i + 回贴；white=可改、black=保留、
+                             gray=线性混合；mask 时 images≤9，输出固定 PNG，
+                             resolution/aspect_ratio 必须 match_first_image/auto，
+                             width/height 必须等于 images[0]
   width/height               官方 0.25MP~16.8MP、≤8:1；本部署匿名上限 2048px
   aspect_ratio               官方枚举（21:9…9:21、match_first_image、auto）
   resolution                 1MP/2MP/1k/2k/hd/fhd/auto/match_first_image 可兑现；
@@ -115,8 +118,12 @@ GET  /v1/flux3-image/results/{imageToken}    sample 的实际图片（JPEG/PNG �
   （按数值是否 >1 自动判别）。最多 32 个；`from`/`src_bbox` 参考对象移动暂不支持。
 - **webhook 不支持**（仅轮询）；`images` 的 URL 输入由本服务代为下载。
 - **官方 3.1 字段的实现边界**：能兑现的直接生效（mode/resolution/width/height/
-  aspect_ratio/bbox/output_format）；上游没有旋钮的（mask/grounding/safety_tolerance/
+  aspect_ratio/bbox/output_format）；上游没有旋钮的（grounding/safety_tolerance/
   webhook/from+src_bbox）一律 422，**不静默丢弃**。
+- **mask 是仿真**：上游 Playground 只认 boxes，没有像素 mask。本服务用
+  i2i 生成后按 mask 回贴：mask 外与 `images[0]` 解码像素完全相等，mask 内
+  编辑力度取决于模型；gray 按比例混合。因此输出必须是 PNG（JPEG 会破坏
+  未编辑像素），且输出尺寸固定为 `images[0]`。
 - t2i（无 `images`）按 `mode=t2i` 提交上游，2026-11-05 公网实测已出图。
 - **`width/height` 的落地方式**：Playground 上游只有「档位 + 比例」，没有精确宽高旋钮。
   本服务按「能覆盖目标长边的最小档位 + 最近合法比例」提交，拿到图后先 cover-crop

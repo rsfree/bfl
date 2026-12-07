@@ -31,6 +31,24 @@ Image.new("RGB", (80, 80), (200, 80, 40)).save(_jpg, format="JPEG")
 JPEG = _jpg.getvalue()
 DATA_URI = "data:image/png;base64," + base64.b64encode(PNG).decode()
 
+_canvas = io.BytesIO()
+Image.new("RGB", (256, 256), (0, 0, 255)).save(_canvas, format="PNG")
+CANVAS = _canvas.getvalue()
+
+_mask = io.BytesIO()
+_m = Image.new("L", (256, 256), 0)
+_m.paste(255, (64, 64, 192, 192))
+_m.save(_mask, format="PNG")
+MASK = _mask.getvalue()
+
+_black = io.BytesIO()
+Image.new("L", (256, 256), 0).save(_black, format="PNG")
+BLACK_MASK = _black.getvalue()
+
+_red = io.BytesIO()
+Image.new("RGB", (256, 256), (255, 0, 0)).save(_red, format="PNG")
+RED = _red.getvalue()
+
 
 @pytest.fixture()
 def api(monkeypatch):
@@ -44,6 +62,13 @@ def api(monkeypatch):
         return JPEG if kwargs.get("output_format") == "jpeg" else JPEG
 
     async def fake_ref(ref):
+        text = str(ref)
+        if "black-mask" in text:
+            return BLACK_MASK
+        if "mask" in text:
+            return MASK
+        if "canvas" in text:
+            return CANVAS
         return PNG
 
     monkeypatch.setattr(native, "_BROWSER_GENERATE", fake_generate)
@@ -130,7 +155,6 @@ def test_official_bbox_is_ymin_xmin_ymax_xmax(api):
 def test_mask_grounding_safety_webhook_are_rejected(api):
     client, _ = api
     cases = [
-        {"prompt": "x", "mask": DATA_URI, "images": [DATA_URI]},
         {"prompt": "x", "grounding": "auto"},
         {"prompt": "x", "safety_tolerance": 5},
         {"prompt": "x", "webhook_url": "https://example.com/hook"},
@@ -161,3 +185,70 @@ def test_legacy_path_keeps_fast_default(api):
     client, seen = api
     _submit(client, {"prompt": "x"}, path="/v1/flux-3-image")
     assert seen["speed"] == "fast"
+
+
+def test_mask_simulation_keeps_outside_pixels(api, monkeypatch):
+    client, seen = api
+
+    async def red_gen(**kwargs):
+        seen.update(kwargs)
+        return RED
+
+    monkeypatch.setattr(native, "_BROWSER_GENERATE", red_gen)
+    r = client.post("/v1/flux-3.1-image", json={
+        "prompt": "make the center red",
+        "images": ["canvas"],
+        "mask": "mask",
+    })
+    assert r.status_code == 200, r.text
+    body = _poll(client, r.json()["id"])
+    assert body["status"] == "Ready", body
+    out = client.get(body["result"]["sample"]).content
+    im = Image.open(io.BytesIO(out)).convert("RGB")
+    assert im.size == (256, 256)
+    # outside the 64..192 box stays the blue canvas exactly
+    assert im.getpixel((10, 10)) == (0, 0, 255)
+    assert im.getpixel((128, 128)) == (255, 0, 0)
+    assert seen["ref_mode"] == "single"
+
+
+def test_mask_requires_match_first_image(api):
+    client, _ = api
+    for body in (
+        {"prompt": "x", "images": ["canvas"], "mask": "mask",
+         "resolution": "1MP"},
+        {"prompt": "x", "images": ["canvas"], "mask": "mask",
+         "aspect_ratio": "16:9"},
+    ):
+        r = client.post("/v1/flux-3.1-image", json=body)
+        assert r.status_code == 422, body
+
+
+def test_mask_black_or_jpeg_is_422(api):
+    client, _ = api
+    r = client.post("/v1/flux-3.1-image", json={
+        "prompt": "x", "images": ["canvas"], "mask": "black-mask"})
+    assert r.status_code == 422
+    assert "no pixels" in r.text
+    r = client.post("/v1/flux-3.1-image", json={
+        "prompt": "x", "images": ["canvas"], "mask": "mask",
+        "output_format": "jpeg"})
+    assert r.status_code == 422
+    assert "requires output_format=png" in r.text
+
+
+def test_mask_with_reference_keeps_canvas_as_main(api, monkeypatch):
+    client, seen = api
+
+    async def red_gen(**kwargs):
+        seen.update(kwargs)
+        return RED
+
+    monkeypatch.setattr(native, "_BROWSER_GENERATE", red_gen)
+    r = client.post("/v1/flux-3.1-image", json={
+        "prompt": "x", "images": ["canvas", "ref"], "mask": "mask"})
+    assert r.status_code == 200, r.text
+    assert _poll(client, r.json()["id"])["status"] == "Ready"
+    assert seen["ref_mode"] == "single"
+    assert seen["image_png"] == CANVAS
+    assert len(seen["refs"]) == 1
