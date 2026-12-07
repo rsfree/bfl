@@ -214,6 +214,8 @@ OFFICIAL_RESOLUTION_TIERS = {
 OFFICIAL_RESOLUTION_UNSUPPORTED = frozenset({
     "4MP", "8MP", "12MP", "16MP", "4k", "8k", "qhd", "uhd",
 })
+FOUR_K_MESSAGE = ("4K resolution is available on the standard service; "
+                  "this endpoint supports up to 2K")
 
 
 def _image_size(media: bytes) -> tuple[int, int] | None:
@@ -232,15 +234,17 @@ def _official_resolution(value: object, first_size: tuple[int, int] | None
     parameter error — return an explicit message so callers can downgrade.
     """
     raw = str(value or "auto")
+    if raw in ("4k", "uhd"):
+        return None, None, FOUR_K_MESSAGE
     if raw in OFFICIAL_RESOLUTION_UNSUPPORTED:
-        return None, None, (f"resolution {raw} exceeds the 2k anonymous "
-                            "upstream ceiling")
+        return None, None, (f"resolution {raw} is not available on this "
+                            "endpoint; maximum is 2K")
     if raw == "match_first_image":
         if first_size is None:
             return None, None, "resolution match_first_image requires images"
         if max(first_size) > MAX_LONG_EDGE:
-            return None, None, (f"first image long edge {max(first_size)} "
-                                "exceeds the 2k anonymous upstream ceiling")
+            return None, None, (f"first image long edge {max(first_size)}px is "
+                                "not available on this endpoint; maximum is 2K")
         tier, _ = _tier_for_exact(*first_size)
         return tier, first_size, None
     mapped = OFFICIAL_RESOLUTION_TIERS.get(raw)
@@ -561,7 +565,10 @@ async def _bridge_run(token: str, image_png: bytes, prompt: str, boxes: list[dic
         # 422 是上游对 images 的校验（短边 <256px 等）：给调用方可执行的原因，
         # 不要把上游原文（含 CF ray / 内部结构）写进 details。
         msg = str(exc)
-        if exc.status == 422:
+        if exc.status == 403 and "4K resolution" in msg:
+            msg = ("4K resolution is available on the standard service; "
+                   "this endpoint supports up to 2K")
+        elif exc.status == 422:
             msg = ("input images rejected by upstream: each image must be at "
                    "least 256x256 pixels")
         await store.put(key, {"status": "error", "error": msg[:300]},
@@ -704,11 +711,13 @@ def register(app: FastAPI) -> None:
         raw_res = payload.get("resolution")
         if raw_res is not None and str(raw_res) not in ("auto", "match_first_image"):
             if str(raw_res) in OFFICIAL_RESOLUTION_UNSUPPORTED:
+                msg = (FOUR_K_MESSAGE if str(raw_res) in ("4k", "uhd")
+                       else f"resolution {raw_res} is not available on this "
+                            f"endpoint; maximum is {MAX_LONG_EDGE}px")
                 return JSONResponse(
                     status_code=422,
                     content={"detail": [{"loc": ["body", "resolution"],
-                                         "msg": f"resolution {raw_res} exceeds the "
-                                                f"{MAX_LONG_EDGE}px anonymous ceiling"}]},
+                                         "msg": msg}]},
                 )
             if str(raw_res) not in OFFICIAL_RESOLUTION_TIERS:
                 return JSONResponse(
@@ -733,8 +742,9 @@ def register(app: FastAPI) -> None:
                 return JSONResponse(
                     status_code=422,
                     content={"detail": [{"loc": ["body", "width"],
-                                         "msg": f"long edge {max(pre_size)} exceeds "
-                                                f"the anonymous {MAX_LONG_EDGE}px ceiling"}]},
+                                         "msg": f"long edge {max(pre_size)}px is not "
+                                                f"available on this endpoint; maximum is "
+                                                f"{MAX_LONG_EDGE}px"}]},
                 )
 
         if mask is not None:
@@ -843,8 +853,9 @@ def register(app: FastAPI) -> None:
                 return JSONResponse(
                     status_code=422,
                     content={"detail": [{"loc": ["body", "mask"],
-                                         "msg": f"images[0] long edge {max(target_size)} "
-                                                f"exceeds the anonymous {MAX_LONG_EDGE}px ceiling"}]},
+                                         "msg": f"images[0] long edge {max(target_size)}px is "
+                                                f"not available on this endpoint; maximum is "
+                                                f"{MAX_LONG_EDGE}px"}]},
                 )
             resolution, _ = _tier_for_exact(*target_size)
             aspect_ratio = _aspect_for_size(*target_size)
@@ -862,8 +873,9 @@ def register(app: FastAPI) -> None:
                     return JSONResponse(
                         status_code=422,
                         content={"detail": [{"loc": ["body", "width"],
-                                             "msg": f"long edge {max(target_size)} exceeds "
-                                                    f"the anonymous {MAX_LONG_EDGE}px ceiling"}]},
+                                             "msg": f"long edge {max(target_size)}px is not "
+                                                    f"available on this endpoint; maximum is "
+                                                    f"{MAX_LONG_EDGE}px"}]},
                     )
                 resolution, _ = _tier_for_exact(*target_size)
                 aspect_ratio = _aspect_for_size(*target_size)
@@ -882,8 +894,9 @@ def register(app: FastAPI) -> None:
                         return JSONResponse(
                             status_code=422,
                             content={"detail": [{"loc": ["body", "resolution"],
-                                                 "msg": f"{max(target_size)}px exceeds the "
-                                                        f"anonymous {MAX_LONG_EDGE}px ceiling"}]},
+                                                 "msg": f"{max(target_size)}px is not available "
+                                                        f"on this endpoint; maximum is "
+                                                        f"{MAX_LONG_EDGE}px"}]},
                         )
                     resolution, _ = _tier_for_exact(*target_size)
                     aspect_ratio = _aspect_for_size(*target_size)

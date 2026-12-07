@@ -269,7 +269,8 @@ def over_2k_error() -> JSONResponse:
     """
     return openai_error(
         422,
-        "FLUX 3.1 supports up to 2k; super-resolution has been removed",
+        "4K resolution is available on the standard service; "
+        "this endpoint supports up to 2K",
         "invalid_request_error",
     )
 
@@ -433,6 +434,12 @@ def wrap_browser_egress_error(
         resp.headers["Retry-After"] = str(
             getattr(exc, "retry_after", None) or _RETRY_AFTER_S)
         return resp
+    if exc.status == 403 and "4K resolution" in str(exc):
+        return openai_error(
+            422,
+            "4K resolution is available on the standard service; "
+            "this endpoint supports up to 2K",
+            "invalid_request_error")
     if exc.status == 451:
         return openai_error(451, _SAFE_ERRORS["content_policy_violation"],
                             "content_policy_violation")

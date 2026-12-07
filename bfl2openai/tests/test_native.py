@@ -135,7 +135,7 @@ def test_native_4k_rejected_before_submission(client, monkeypatch):
         r = client.post("/v1/flux-3-image", json=body)
         assert r.status_code == 422, body
         body_text = json.dumps(r.json(), ensure_ascii=False)
-        assert "2k" in body_text or "2048" in body_text
+        assert "2k" in body_text.lower() or "2048" in body_text
     assert not called
 
 

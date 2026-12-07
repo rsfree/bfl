@@ -120,7 +120,9 @@ def test_resolution_enum_and_2k_ceiling(api):
         r = client.post("/v1/flux-3.1-image",
                         json={"prompt": "x", "resolution": bad})
         assert r.status_code == 422, bad
-        assert "ceiling" in r.text
+        text = r.text.lower()
+        assert "not available" in text or "4k resolution is available" in text
+        assert "bfl" not in text and "anonymous" not in text and "playground" not in text
 
 
 def test_hd_resolution_sets_exact_pixels(api):
@@ -252,3 +254,30 @@ def test_mask_with_reference_keeps_canvas_as_main(api, monkeypatch):
     assert seen["ref_mode"] == "single"
     assert seen["image_png"] == CANVAS
     assert len(seen["refs"]) == 1
+
+
+def test_4k_error_is_generic_and_does_not_leak_upstream(api):
+    client, _ = api
+    r = client.post("/v1/flux-3.1-image",
+                    json={"prompt": "x", "resolution": "4k"})
+    assert r.status_code == 422
+    text = r.text.lower()
+    assert "4k resolution is available" in text
+    assert "bfl" not in text
+    assert "anonymous" not in text
+    assert "playground" not in text
+
+
+def test_upstream_4k_403_is_sanitized(monkeypatch):
+    from bfl2openai import server
+    from bfl2openai.browser_egress_client import BrowserEgressError
+
+    exc = BrowserEgressError(
+        'submit 403: {"error":"4K resolution is available to BFL accounts only."}',
+        status=403)
+    resp = server.wrap_browser_egress_error(exc)
+    assert resp.status_code == 422
+    body = resp.body.decode().lower()
+    assert "4k resolution is available" in body
+    assert "bfl" not in body
+    assert "accounts" not in body

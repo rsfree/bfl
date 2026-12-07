@@ -200,7 +200,9 @@ def test_31_rejects_over_2k_instead_of_mps(client, fake_job):
         "model": "flux-3.1-image", "prompt": "x", "size": "4096x4096",
     })
     assert resp.status_code == 422
-    assert "2k" in resp.json()["error"]["message"]
+    msg = resp.json()["error"]["message"]
+    assert "2k" in msg.lower()
+    assert "bfl" not in msg.lower() and "anonymous" not in msg.lower()
     assert fake_job == {}  # 没有提交生成
 
 
