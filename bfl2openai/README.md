@@ -28,6 +28,10 @@
 所有超过 2k 的请求（`resolution` 或 `size`/`width` 长边）在**提交前** 422，
 不静默降级、不消耗生成额度。
 
+档位别名（2026-12-09 补）：上游 studio UI 显示为 `768 / 1K / 1.5K / 2K`，
+这些标签与 `1MP / 2MP` 面积写法都可作为 `resolution` 传入，`size` 也接受
+`"2K"` 这类标签；大小写不敏感，内部统一归一化到上表的 line 值。
+
 ## 上传句柄与异步任务（jimeng 形状）
 
 ```
@@ -322,7 +326,18 @@ curl -s --noproxy '*' -X POST http://127.0.0.1:8977/v1/images/edits \
   `size:"3:2"` 静默落 `auto`（横图请求回来是 1488×2731 竖图，无报错），
   `"1536×1024"`（全角乘号）同样失效且长边也解析不到。非法值（`"foo"`、`"10:1"`）
   仍 fallback `auto`。像素写法的长边超过 2048 会直接 422（MPS 已移除），
-  比例写法只影响 `aspectRatio`。映射单测见 `tests/test_size_ratio.py`。
+  比例写法只影响 `aspectRatio`。映射单测见 `tests/test_size_tier.py`。
+
+  **档位标签写法也认（2026-12-09 补）**：上游 studio 的 UI 把档位显示成
+  `768 / 1K / 1.5K / 2K`，客户端照着界面传 `size: "2K"` 时按别名表换算到 line 值
+  （`"768"`→`768sq`、`"1K"`→`1k`、`"1.5K"`→`1.5k`、`"2K"`→`2k`，官方面积写法
+  `1MP/2MP` 同样接受）。修前这类标签解析不到长边，会静默落默认 1.5k 档——
+  `size:"2K"` 实际拿 1536² 而不是 2048²，且无任何报错。
+
+  **显式 `resolution` 走白名单（2026-12-09 补）**：`768/1k/1.5k/2k` 及别名
+  （`768sq/1K/1.5K/2K/1MP/2MP`）归一化后生效；`4k/8k/uhd/4MP…` 仍回
+  「supports up to 2K」的能力错误；未知值（如 `"ultra"`）提交前 422
+  （此前原样透传给 sidecar/上游，错误要么晚到要么被静默换档）。
 - `GET /v1/images/results/{imageToken}` — 本地 blob（24h）或上游 media 代理。
 - `GET /v1/models` — 规范名 + 全部历史别名（别名用 `root` 指回规范名）。
 - `GET /healthz` — `{ok, model, aliases, upstream}`。

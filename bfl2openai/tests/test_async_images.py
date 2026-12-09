@@ -167,6 +167,21 @@ def test_4k_is_rejected(client):
     assert r.status_code == 422
 
 
+def test_resolution_aliases_are_accepted(client, monkeypatch):
+    """UI 标签 2K / 768 与大小写混写都归一到 line 值；未知值 422（2026-12-09）。"""
+    async def hang(*a, **kw):
+        await _never()
+
+    monkeypatch.setattr(async_images, "native_submit", hang)
+    for good in ("2K", "768", "1MP"):
+        r = client.post("/async/v1/images/generations",
+                        json={"prompt": "x", "resolution": good})
+        assert r.status_code == 202, good
+    r = client.post("/async/v1/images/generations",
+                    json={"prompt": "x", "resolution": "ultra"})
+    assert r.status_code == 422
+
+
 DATA_URI = "data:image/png;base64," + base64.b64encode(RAW).decode()
 NEVER = None
 

@@ -125,6 +125,15 @@ def test_resolution_enum_and_2k_ceiling(api):
         assert "bfl" not in text and "anonymous" not in text and "playground" not in text
 
 
+def test_ui_tier_labels_are_accepted(api):
+    """上游 UI 显示 768/1K/1.5K/2K；照着界面传参不该 422（2026-12-09）。"""
+    client, seen = api
+    _submit(client, {"prompt": "x", "resolution": "768"})
+    assert seen["resolution"] == "768sq"
+    _submit(client, {"prompt": "x", "resolution": "2K"})   # 大小写混写也命中
+    assert seen["resolution"] == "2k"
+
+
 def test_hd_resolution_sets_exact_pixels(api):
     client, seen = api
     body = _submit(client, {"prompt": "x", "resolution": "hd"})

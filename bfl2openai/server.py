@@ -569,6 +569,10 @@ def _gate_resolution(raw: object) -> tuple[str | None, JSONResponse | None]:
     token = str(raw).strip().lower()
     if not token:
         return None, None
+    if token == "auto":
+        # 上游的 auto 在本门没有像素含义：等同「没给档位」，按 size 反推/
+        # 落默认 1.5k，避免把 auto 原样透传给不清楚它的 sidecar。
+        return None, None
     if token in _OVER_2K_RESOLUTIONS:
         return token, None            # 交给 over_2k_error() 统一回 422
     tier = normalize_resolution(token)

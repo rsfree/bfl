@@ -235,11 +235,9 @@ OFFICIAL_RESOLUTION_TIERS = {
     # 客户端不该吃 422。
     "768": ("768sq", None), "768sq": ("768sq", None), "1.5k": ("1.5k", None),
 }
-#: 错误信息里展示的官方写法（查找用上面的小写键，展示保留官方大小写）
-OFFICIAL_RESOLUTION_NAMES = ("1MP", "2MP", "1k", "1.5k", "2k", "768", "hd",
-                             "fhd", "auto")
+#: 超过 2k 的档位（大写 MP / 小写 k 混写，查找前统一小写给上面的表命中）
 OFFICIAL_RESOLUTION_UNSUPPORTED = frozenset({
-    "4MP", "8MP", "12MP", "16MP", "4k", "8k", "qhd", "uhd",
+    "4mp", "8mp", "12mp", "16mp", "4k", "8k", "qhd", "uhd",
 })
 FOUR_K_MESSAGE = ("4K resolution is available on the standard service; "
                   "this endpoint supports up to 2K")
@@ -253,11 +251,17 @@ def _image_size(media: bytes) -> tuple[int, int] | None:
         return None
 
 
+def _display_resolution(key: str) -> str:
+    """查找键 -> 官方展示写法（只有面积档位是 "数字 + MP"）。"""
+    return key[:-2] + "MP" if key.endswith("mp") else key
+
+
 def _resolution_enum_names() -> str:
     """resolution 枚举的展示文案（查找键小写，展示用官方写法）。"""
-    return ", ".join(sorted(set(OFFICIAL_RESOLUTION_NAMES)
-                            | OFFICIAL_RESOLUTION_UNSUPPORTED
-                            | {"match_first_image"}))
+    keys = (set(OFFICIAL_RESOLUTION_TIERS)
+            | set(OFFICIAL_RESOLUTION_UNSUPPORTED)
+            | {"match_first_image"})
+    return ", ".join(sorted(_display_resolution(k) for k in keys))
 
 
 def _official_resolution(value: object, first_size: tuple[int, int] | None

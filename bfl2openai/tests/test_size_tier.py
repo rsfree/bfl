@@ -19,7 +19,11 @@ from fastapi.testclient import TestClient
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from bfl2openai import server  # noqa: E402
-from bfl2openai.bridging import tier_for_long_edge  # noqa: E402
+from bfl2openai.bridging import (  # noqa: E402
+    long_edge_of_size,
+    normalize_resolution,
+    tier_for_long_edge,
+)
 
 TESTS_DIR = Path(__file__).resolve().parent
 SAMPLE = TESTS_DIR / "sample_input.png"
@@ -45,6 +49,39 @@ def client():
 ])
 def test_tier_mapping(px, tier):
     assert tier_for_long_edge(px) == tier
+
+
+@pytest.mark.parametrize(("size", "edge", "tier"), [
+    # 上游 studio 的 UI 标签（768 / 1K / 1.5K / 2K）——客户端照着界面传参时
+    # 必须换成 line 值，否则 "2K" 会静默落默认 1.5k 档拿 1536²。
+    ("2K", 2048, "2k"), ("2k", 2048, "2k"),
+    ("1K", 1024, "1k"), ("1.5K", 1536, "1.5k"), ("768", 768, "768sq"),
+    # 官方/legacy 写法仍按原样工作
+    ("1MP", 1024, "1k"), ("2MP", 2048, "2k"), ("768sq", 768, "768sq"),
+])
+def test_size_aliases_resolve_to_tiers(size, edge, tier):
+    assert normalize_resolution(size) == tier
+    assert long_edge_of_size(size) == edge
+    assert tier_for_long_edge(long_edge_of_size(size)) == tier
+
+
+@pytest.mark.parametrize(("size", "edge", "tier"), [
+    ("2048x2048", 2048, "2k"), ("1536×1024", 1536, "1.5k"),
+    ("768x768", 768, "768sq"),
+])
+def test_pixel_size_still_maps_through_long_edge(size, edge, tier):
+    """像素写法不经别名表，仍走长边映射（两条路互不干扰）。"""
+    assert normalize_resolution(size) is None
+    assert long_edge_of_size(size) == edge
+    assert tier_for_long_edge(long_edge_of_size(size)) == tier
+
+
+@pytest.mark.parametrize(("size", "edge"), [
+    ("3:2", None), ("auto", None), ("", None), (None, None),
+    ("4096x4096", 4096),          # 像素写法仍走长边，交给上层 422
+])
+def test_size_aliases_do_not_invent_edges(size, edge):
+    assert long_edge_of_size(size) == edge
 
 
 @pytest.fixture()
@@ -96,6 +133,50 @@ def test_generations_huge_pixel_is_rejected(client, fake_job):
                     json={"prompt": "x", "size": "4096x4096"})
     assert r.status_code == 422
     assert fake_job == {}
+
+
+def test_generations_tier_label_size_picks_tier(client, fake_job):
+    """size="2K"（UI 标签）必须出 2048²，不能静默落默认 1.5k（2026-12-09）。"""
+    r = client.post("/v1/images/generations",
+                    json={"prompt": "x", "size": "2K"})
+    assert r.status_code == 200
+    assert fake_job["resolution"] == "2k"
+
+
+def test_generations_ui_resolution_alias_is_normalized(client, fake_job):
+    """resolution="768" 是 UI 写法，上游 line 值是 768sq。"""
+    r = client.post("/v1/images/generations",
+                    json={"prompt": "x", "resolution": "768"})
+    assert r.status_code == 200
+    assert fake_job["resolution"] == "768sq"
+
+
+def test_generations_unknown_resolution_is_rejected(client, fake_job):
+    """未知档位不再透传给上游：错误要早到、且不消耗生成额度。"""
+    r = client.post("/v1/images/generations",
+                    json={"prompt": "x", "resolution": "ultra"})
+    assert r.status_code == 422
+    assert "resolution must be one of" in r.text
+    assert fake_job == {}
+
+
+def test_generations_over_2k_resolution_keeps_capability_error(client, fake_job):
+    """4k/uhd 仍走 over_2k_error，不降级成参数错误。"""
+    for bad in ("4k", "8k", "uhd"):
+        r = client.post("/v1/images/generations",
+                        json={"prompt": "x", "resolution": bad})
+        assert r.status_code == 422
+        assert "supports up to 2K" in r.text
+    assert fake_job == {}
+
+
+def test_edits_tier_label_size_picks_tier(client, fake_job):
+    with SAMPLE.open("rb") as fh:
+        r = client.post("/v1/images/edits",
+                        files={"image": ("in.png", fh, "image/png")},
+                        data={"prompt": "warmer", "size": "1.5K"})
+    assert r.status_code == 200
+    assert fake_job["resolution"] == "1.5k"
 
 
 def test_edits_pixel_size_picks_tier(client, fake_job):
