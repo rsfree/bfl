@@ -22,6 +22,12 @@
 #       READY_TIMEOUT=600 ./deploy.sh <tag> 单台预热等待上限，默认 480s
 set -eu
 
+# 🔴 2026-12-09：node-10 不再部署 bfl（用户明确要求）。
+# 保留脚本与 compose 仅作历史参考；生产只有 core-2 一处在役。
+# 这里硬停，避免「照着旧文档跑一遍」把服务又拉起一份。
+echo "refuse: node-10 不再部署 bfl（2026-12-09 起）。生产部署请用 deploy/core-2/deploy.sh" >&2
+exit 1
+
 TAG=${1:?用法: ./deploy.sh <image-tag>}
 JUMP=${JUMP:-jump-ops}
 HOST=${HOST:-node-10}
