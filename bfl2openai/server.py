@@ -450,14 +450,16 @@ def wrap_browser_egress_error(
         return openai_error(451, _SAFE_ERRORS["content_policy_violation"],
                             "content_policy_violation")
     if exc.status == 422:
-        # 上游 body / 档位校验失败。已知两种成因：`images` 某项短边 <256px，
-        # 以及 i2i 在 768 档配小画布（2026-12-09 实测）。都是客户端可修的
-        # 输入问题：重试无用，502 只会让客户端无限重试并算成"网关故障"。
+        # 上游参数/档位校验失败。已知两种成因，都是客户端可修的输入问题：
+        #   1. `images` 某项短边 <256px（submit 阶段就拒）；
+        #   2. 图生图的画布短边 <512px —— submit 收下，生成阶段才 422
+        #      （2026-12-09 实测：400px 必错，512px 起正常，openapi 未记录）。
+        # 重试无用，502 只会让客户端无限重试并算成"网关故障"。
         return openai_error(
             400,
-            "upstream rejected the request parameters; check that every input "
-            "image is at least 256x256 and that the requested size/resolution "
-            "tier fits the input",
+            "upstream rejected the request parameters; for image editing the "
+            "input's short edge must be at least 512px (256px passes upload "
+            "but fails generation), and the size tier must fit the input",
             "invalid_request_error")
     if exc.status == 413 or "413" in str(exc) \
             or "Request Entity Too Large" in str(exc):
@@ -1215,10 +1217,11 @@ async def _browser_generate(*, deadline: float | None = None, **kwargs) -> bytes
 def effective_resolution(mode: str, aspect_ratio: str, resolution: str) -> str:
     """上游实际收到的档位（当前只做一处修正：i2i 避开 768sq）。
 
-    2026-12-09 线上实测：`size=768x768`（768sq）+ 图生图，画布 400px 时
-    上游 submit 受理、轮询阶段回 422；画布 640/800 正常。i2i 的输出本来
-    就由画布决定（档位只是上限），768 档没有任何兑现意义 —— 升到 1k
-    只为避开这个上游组合，产物像素不变。
+    2026-12-09 线上实测：i2i + 768sq 在 400px 画布上 submit 受理、轮询
+    才 422。同一画布换 1k 也失败 —— 所以真正的门槛是**画布短边 ≥512**
+    （见 README 已知边界），档位只是叠加因素。i2i 的输出本来就由画布
+    决定、768 档没有任何兑现意义，统一提到 1k 是保守规避（避免"档位把
+    画布往上拉"这个未验证的边角），产物像素不变（由 size 重采样兑现）。
     """
     gen = bridging.ensure_resolution_capacity(aspect_ratio, resolution)
     if mode == "i2i" and gen == "768sq":

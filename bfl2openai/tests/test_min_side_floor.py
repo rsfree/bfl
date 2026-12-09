@@ -170,7 +170,8 @@ def test_422_from_sidecar_maps_to_400(monkeypatch):
     assert r.status_code == 400, r.text
     body = r.json()["error"]
     assert body["type"] == "invalid_request_error"
-    assert "256x256" in body["message"]
+    # 文案有两个下限：submit 的 256px 与图生图生成期的 512px（2026-12-09）
+    assert "512px" in body["message"] and "256px" in body["message"]
     assert "Images[2]" not in r.text, "不得泄漏上游原文"
 
 
