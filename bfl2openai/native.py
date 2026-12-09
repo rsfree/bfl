@@ -565,13 +565,11 @@ async def _bridge_run(token: str, image_png: bytes, prompt: str, boxes: list[dic
             mode = "t2i"
         gen_resolution = bridging.ensure_resolution_capacity(aspect_ratio, resolution)
         # 同一套上传预算（桥也直连 sidecar，不走 upstream 的 normalize）；
-        # 图生图的画布另走 512 地板（上游生成期硬下限，2026-12-09）。
+        # 图生图的画布另走面积地板（上游生成期硬下限，2026-12-09）。
         fit_main, fit_refs = payload_mod.fit_body_budget(
             image_png or b"", [b for b, _ in (reference_images or [])],
-            main_min_side=(payload_mod.I2I_CANVAS_MIN_SIDE
-                           if mode == "i2i" else payload_mod.UPSTREAM_MIN_SIDE),
-            main_target_side=(payload_mod.I2I_CANVAS_TARGET_SIDE
-                              if mode == "i2i" else None))
+            main_min_area=(payload_mod.I2I_CANVAS_MIN_AREA
+                           if mode == "i2i" else 0))
         # server.py injects its pool-aware wrapper: native requests must lease
         # a 2090 slot like every other door, otherwise they are stuck on the
         # 32 sidecar pages and burn them (429) while 410 slots sit idle

@@ -145,8 +145,10 @@ def test_generations_data_uri_below_floor_is_floored(sidecar):
     r = client.post("/v1/images/generations", json={
         "prompt": "x", "image": [uri], "response_format": "b64_json"})
     assert r.status_code == 200, r.text
-    # 图生图的画布走 512 地板（上游生成期硬下限，2026-12-09），40×30 等比放大。
-    assert dims(sidecar["image_png"]) == (683, 512)
+    # 图生图画布走面积地板（上游生成期硬下限，2026-12-09）：40×30 先补到
+    # 短边 256，再按面积放大到 ≥512²。只断言面积，不锁死具体像素。
+    w, h = dims(sidecar["image_png"])
+    assert w * h >= payload.I2I_CANVAS_MIN_AREA
 
 
 # ---------------------------------------------------------------- 错误语义
@@ -171,8 +173,8 @@ def test_422_from_sidecar_maps_to_400(monkeypatch):
     assert r.status_code == 400, r.text
     body = r.json()["error"]
     assert body["type"] == "invalid_request_error"
-    # 文案有两个下限：submit 的 256px 与图生图生成期的 512px（2026-12-09）
-    assert "512px" in body["message"] and "256px" in body["message"]
+    # 文案给可执行的判据：图生图画布的面积下限（0.26MP ≈ 512²）
+    assert "0.26MP" in body["message"] and "512x512" in body["message"]
     assert "Images[2]" not in r.text, "不得泄漏上游原文"
 
 

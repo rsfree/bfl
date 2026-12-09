@@ -459,14 +459,14 @@ def wrap_browser_egress_error(
     if exc.status == 422:
         # 上游参数/档位校验失败。已知两种成因，都是客户端可修的输入问题：
         #   1. `images` 某项短边 <256px（submit 阶段就拒）；
-        #   2. 图生图的画布短边 <512px —— submit 收下，生成阶段才 422
-        #      （2026-12-09 实测：400px 必错，512px 起正常，openapi 未记录）。
+        #   2. 图生图的画布**面积**太小（2026-12-09 实测：480×480=230k 失败、
+        #      640×480=307k 成功，判据是面积不是短边），submit 收下、生成期才拒。
         # 重试无用，502 只会让客户端无限重试并算成"网关故障"。
         return openai_error(
             400,
             "upstream rejected the request parameters; for image editing the "
-            "input's short edge must be at least 512px (256px passes upload "
-            "but fails generation), and the size tier must fit the input",
+            "canvas must be at least ~0.26MP (e.g. 512x512), and the size "
+            "tier must fit the input",
             "invalid_request_error")
     if exc.status == 413 or "413" in str(exc) \
             or "Request Entity Too Large" in str(exc):
@@ -1310,10 +1310,8 @@ async def _run_job_impl(
             # I2I_CANVAS_MIN_SIDE）；t2i / composition 仍是 256。
             main_out, refs_out = payload.fit_body_budget(
                 image_png or b"", [b for b, _ in (reference_images or [])],
-                main_min_side=(payload.I2I_CANVAS_MIN_SIDE
-                               if mode == "i2i" else payload.UPSTREAM_MIN_SIDE),
-                main_target_side=(payload.I2I_CANVAS_TARGET_SIDE
-                                  if mode == "i2i" else None))
+                main_min_area=(payload.I2I_CANVAS_MIN_AREA
+                               if mode == "i2i" else 0))
             names = [n for _, n in (reference_images or [])]
             sidecar_upload = (
                 main_out or None,

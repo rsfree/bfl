@@ -164,21 +164,29 @@ def test_effective_resolution(mode, ratio, asked, want):
 # ---------------------------------------------------------- 画布 512 地板
 
 
-def test_i2i_canvas_below_512_is_upscaled():
-    """400px 画布：submit 能过、生成期必挂 —— 适配层先放大到 512。"""
+def test_i2i_canvas_below_area_floor_is_upscaled():
+    """400px 画布（160k 面积）：submit 能过、生成期必挂 —— 先放大。"""
     out, _ct = payload_mod.normalize_image(
-        _png(400, 400), min_side=payload_mod.I2I_CANVAS_MIN_SIDE,
-        target_side=payload_mod.I2I_CANVAS_TARGET_SIDE)
+        _png(400, 400), min_area=payload_mod.I2I_CANVAS_MIN_AREA)
+    with Image.open(io.BytesIO(out)) as im:
+        assert im.size[0] * im.size[1] >= payload_mod.I2I_CANVAS_MIN_AREA
+
+
+def test_square_480_is_upscaled_despite_ok_short_edge():
+    """480×480（230k）线上实测失败、640×480（307k）成功 ⇒ 判据是面积。"""
+    data = _png(480, 480)
+    out, _ct = payload_mod.normalize_image(
+        data, min_area=payload_mod.I2I_CANVAS_MIN_AREA)
+    assert out is not data
     with Image.open(io.BytesIO(out)) as im:
         assert im.size == (512, 512)
 
 
 def test_common_4_3_canvas_is_not_resampled():
-    """640×480（短边 480）不放大也能成功，不能被无谓重采样。"""
+    """640×480（307k）本身就能成功，不能被无谓重采样。"""
     data = _png(640, 480)
     out, _ct = payload_mod.normalize_image(
-        data, min_side=payload_mod.I2I_CANVAS_MIN_SIDE,
-        target_side=payload_mod.I2I_CANVAS_TARGET_SIDE)
+        data, min_area=payload_mod.I2I_CANVAS_MIN_AREA)
     assert out is data
 
 
