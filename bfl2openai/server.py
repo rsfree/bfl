@@ -449,6 +449,13 @@ def wrap_browser_egress_error(
     if exc.status == 451:
         return openai_error(451, _SAFE_ERRORS["content_policy_violation"],
                             "content_policy_violation")
+    if exc.status == 422 and "moderation" in str(exc):
+        # 上游用 422 同时表达「审核拒绝」和「参数不合法」两种语义，判据在
+        # body 的 code=moderation / moderationKind（2026-12-09 15:05 线上
+        # 12 连发全是前者）。这一条必须排在下面的参数分支前面，滚动发布
+        # 期旧 sidecar 仍可能把 422 原样送来。
+        return openai_error(451, _SAFE_ERRORS["content_policy_violation"],
+                            "content_policy_violation")
     if exc.status == 422:
         # 上游参数/档位校验失败。已知两种成因，都是客户端可修的输入问题：
         #   1. `images` 某项短边 <256px（submit 阶段就拒）；

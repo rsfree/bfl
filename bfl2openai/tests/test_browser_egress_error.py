@@ -56,6 +56,12 @@ def _err(status: int, text: str) -> bec.BrowserEgressError:
     # 实测）：以前和 451 合并上报，客户端会误以为是内容违规去改 prompt。
     (_err(422, '{"error":"HTTP 422: i2i at 768sq rejected"}'),
      400, "invalid_request_error"),
+    # 但上游拿 422 也表达**审核拒绝**（code=moderation）—— 2026-12-09 15:05
+    # 线上 12 连发全是这种，被上面那条归因成"改尺寸"，必须按 body 判。
+    (_err(422, '{"error":"{\\"status\\":\\"error\\",\\"error\\":\\"Your input '
+               'was flagged by content moderation.\\",\\"code\\":\\"moderation\\",'
+               '\\"moderationKind\\":\\"request\\"}"}'),
+     451, "content_policy_violation"),
 ])
 def test_status_mapping(exc, code, kind):
     resp = server.wrap_browser_egress_error(exc)

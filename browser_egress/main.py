@@ -1659,10 +1659,14 @@ async def generate(req: GenReq):
             elif st["status"] == 451:
                 return JSONResponse(status_code=451, content={"error": last})
             elif st["status"] == 422:
-                # 轮询阶段的 422 = 上游在生成期才暴露的**参数**错误
-                # （2026-12-09 实测：i2i 用 768 档 + 400px 画布）。
-                # 以前和 451 合并上报，客户端以为内容违规去改 prompt，
-                # 但真正该改的是 size/档位 —— 原样上行，由上层给 400。
+                # 上游拿 422 表达**两种**语义，必须看 body 分：
+                #   code=moderation / moderationKind=... → 内容审核拒绝
+                #   （2026-12-09 15:05 线上 12 连发，全是这种）
+                #   其它 → 参数/档位问题（图生图画布短边 <512px）
+                # 只看状态码会把审核拒绝报成"改尺寸"，客户端永远改不好。
+                if "moderation" in last:
+                    return JSONResponse(status_code=451,
+                                        content={"error": last})
                 return JSONResponse(status_code=422, content={"error": last})
             elif st["status"] == 429:
                 # 轮询侧同样会吃 CF 边缘频率限制。原实现把 429 当普通抖动，
