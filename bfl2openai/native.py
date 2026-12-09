@@ -175,7 +175,14 @@ def _png_bytes(ctx_image_data: bytes, source: str) -> bytes:
 
 
 async def _reference_png(ref: str) -> bytes:
-    """One official `images` entry (URL, data URI or base64) as PNG bytes."""
+    """One official `images` entry (URL, data URI, base64 or @image# handle)."""
+    if ref.startswith("@image#"):
+        # 2026-12-09：句柄此前只在 prompt 里解析，`images`/`image` 直接
+        # 放句柄会落到下面的 base64 分支报错。README 承诺了这条，补上。
+        raw = await uploads_mod.load_handle_bytes(ref)
+        if raw is None:
+            raise ValueError(f"unknown or expired image reference: {ref}")
+        return _png_bytes(raw, ref[:60])
     if ref.startswith("data:"):
         _, _, payload = ref.partition(",")
         try:
@@ -197,6 +204,20 @@ async def _reference_png(ref: str) -> bytes:
 
 MAX_BOXES = 32
 
+
+def ref_error_message(exc: Exception) -> str:
+    """引用图错误 → 可回给客户端的文案（2026-12-09）。
+
+    `ValueError` 是**格式**问题，文案本身安全且能告诉调用方怎么改
+    （"must be http(s) URLs, data URIs or base64"）。URL 拉取失败抛的是
+    `UpstreamError`，原文带着出口代理与 curl 特征（线上实测客户端收到
+    `ProxyError: ... cannot complete SOCKS5`）—— 那条只落日志。
+    """
+    if isinstance(exc, ValueError):
+        return str(exc)
+    return ("reference image could not be loaded "
+            "(unreachable URL, or the payload is not an image)")
+
 #: official FLUX 3.1 enums (openapi 2026-12-07)
 OFFICIAL_ASPECT_RATIOS = frozenset({
     "21:9", "2:1", "16:9", "3:2", "7:5", "4:3", "5:4", "1:1",
@@ -204,13 +225,19 @@ OFFICIAL_ASPECT_RATIOS = frozenset({
     "match_first_image", "auto",
 })
 #: official resolution -> (playground tier, exact target when it has pixel meaning)
+#: 键统一小写，客户端大小写混写（"2K"/"1mp"）都能命中官方写法。
 OFFICIAL_RESOLUTION_TIERS = {
-    "1MP": ("1k", None), "1k": ("1k", None), "auto": ("1k", None),
-    "2MP": ("2k", None), "2k": ("2k", None),
+    "1mp": ("1k", None), "1k": ("1k", None), "auto": ("1k", None),
+    "2mp": ("2k", None), "2k": ("2k", None),
     "hd": ("1k", (1280, 720)), "fhd": ("2k", (1920, 1080)),
-    # legacy adapter tiers stay accepted for the old /v1/flux-3-image clients
-    "768sq": ("768sq", None), "1.5k": ("1.5k", None),
+    # legacy adapter tiers stay accepted for the old /v1/flux-3-image clients;
+    # "768" 是上游 studio UI 上显示的标签（line 值是 768sq），照着界面传参的
+    # 客户端不该吃 422。
+    "768": ("768sq", None), "768sq": ("768sq", None), "1.5k": ("1.5k", None),
 }
+#: 错误信息里展示的官方写法（查找用上面的小写键，展示保留官方大小写）
+OFFICIAL_RESOLUTION_NAMES = ("1MP", "2MP", "1k", "1.5k", "2k", "768", "hd",
+                             "fhd", "auto")
 OFFICIAL_RESOLUTION_UNSUPPORTED = frozenset({
     "4MP", "8MP", "12MP", "16MP", "4k", "8k", "qhd", "uhd",
 })
@@ -226,14 +253,22 @@ def _image_size(media: bytes) -> tuple[int, int] | None:
         return None
 
 
+def _resolution_enum_names() -> str:
+    """resolution 枚举的展示文案（查找键小写，展示用官方写法）。"""
+    return ", ".join(sorted(set(OFFICIAL_RESOLUTION_NAMES)
+                            | OFFICIAL_RESOLUTION_UNSUPPORTED
+                            | {"match_first_image"}))
+
+
 def _official_resolution(value: object, first_size: tuple[int, int] | None
                          ) -> tuple[str | None, tuple[int, int] | None, str | None]:
     """Map an official 3.1 `resolution` onto the anonymous playground tiers.
 
     Anything above 2k is a capability boundary of this deployment, not a
     parameter error — return an explicit message so callers can downgrade.
+    写法大小写不敏感（客户端会传 "2K"/"1mp"），查找前统一小写。
     """
-    raw = str(value or "auto")
+    raw = str(value or "auto").strip().lower()
     if raw in ("4k", "uhd"):
         return None, None, FOUR_K_MESSAGE
     if raw in OFFICIAL_RESOLUTION_UNSUPPORTED:
@@ -249,10 +284,7 @@ def _official_resolution(value: object, first_size: tuple[int, int] | None
         return tier, first_size, None
     mapped = OFFICIAL_RESOLUTION_TIERS.get(raw)
     if mapped is None:
-        return None, None, "resolution must be one of " + ", ".join(
-            sorted(set(OFFICIAL_RESOLUTION_TIERS)
-                   | OFFICIAL_RESOLUTION_UNSUPPORTED
-                   | {"match_first_image"}))
+        return None, None, "resolution must be one of " + _resolution_enum_names()
     return mapped[0], mapped[1], None
 
 
@@ -709,9 +741,12 @@ def register(app: FastAPI) -> None:
         # Preflight size/resolution errors before downloading any image: a
         # 4k request with a bad reference should say "4k", not "undecodable".
         raw_res = payload.get("resolution")
-        if raw_res is not None and str(raw_res) not in ("auto", "match_first_image"):
-            if str(raw_res) in OFFICIAL_RESOLUTION_UNSUPPORTED:
-                msg = (FOUR_K_MESSAGE if str(raw_res) in ("4k", "uhd")
+        # 写法规整成小写再判定："2K"/"1mp" 是客户端常见写法（UI 标签与官方
+        # 枚举混用），大小写不该决定 422 与否。
+        res_key = "" if raw_res is None else str(raw_res).strip().lower()
+        if res_key and res_key not in ("auto", "match_first_image"):
+            if res_key in OFFICIAL_RESOLUTION_UNSUPPORTED:
+                msg = (FOUR_K_MESSAGE if res_key in ("4k", "uhd")
                        else f"resolution {raw_res} is not available on this "
                             f"endpoint; maximum is {MAX_LONG_EDGE}px")
                 return JSONResponse(
@@ -719,15 +754,12 @@ def register(app: FastAPI) -> None:
                     content={"detail": [{"loc": ["body", "resolution"],
                                          "msg": msg}]},
                 )
-            if str(raw_res) not in OFFICIAL_RESOLUTION_TIERS:
+            if res_key not in OFFICIAL_RESOLUTION_TIERS:
                 return JSONResponse(
                     status_code=422,
                     content={"detail": [{"loc": ["body", "resolution"],
                                          "msg": "resolution must be one of "
-                                                + ", ".join(sorted(
-                                                    set(OFFICIAL_RESOLUTION_TIERS)
-                                                    | OFFICIAL_RESOLUTION_UNSUPPORTED
-                                                    | {"match_first_image"}))}]},
+                                                + _resolution_enum_names()}]},
                 )
         if payload.get("width") is not None or payload.get("height") is not None:
             try:
@@ -774,10 +806,11 @@ def register(app: FastAPI) -> None:
         try:
             png = await _reference_png(refs[0]) if refs else None
         except (ValueError, OSError, upstream.UpstreamError) as exc:
+            log.warning("images[0] rejected: %s", exc)
             return JSONResponse(
                 status_code=422,
                 content={"detail": [{"loc": ["body", "images"],
-                                     "msg": str(exc)}]},
+                                     "msg": ref_error_message(exc)}]},
             )
 
         # 多参考图：refs[1:] 转发为 references 文件部件（上游按部件+filename
@@ -801,10 +834,11 @@ def register(app: FastAPI) -> None:
             try:
                 mask_png = await _reference_png(mask)
             except (ValueError, OSError, upstream.UpstreamError) as exc:
+                log.warning("mask rejected: %s", exc)
                 return JSONResponse(
                     status_code=422,
                     content={"detail": [{"loc": ["body", "mask"],
-                                         "msg": str(exc)}]},
+                                         "msg": ref_error_message(exc)}]},
                 )
             if first_size is None:
                 return JSONResponse(

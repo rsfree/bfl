@@ -47,7 +47,7 @@ from fastapi.responses import JSONResponse
 from . import native
 from . import upstream
 from . import store
-from .bridging import ensure_resolution_capacity, parse_boxes
+from .bridging import ensure_resolution_capacity, normalize_resolution, parse_boxes
 
 log = logging.getLogger("bfl2openai.async_images")
 
@@ -250,12 +250,15 @@ def register(app: FastAPI) -> None:
                                      "msg": "Field required"}]},
             )
         resolution = str(payload.get("resolution") or "1k")
-        if resolution in ("4k", "8k"):
+        if resolution.lower() in ("4k", "8k"):
             return JSONResponse(
                 status_code=422,
                 content={"detail": "resolution above 2k is no longer supported; "
                                    "super-resolution has been removed"},
             )
+        # 别名归一化：UI 标签（768 / 2K）与官方面积写法（1MP/2MP）都收敛到
+        # line 值，否则照着上游界面传参的客户端会吃一个看不懂的 invalid resolution。
+        resolution = normalize_resolution(resolution) or resolution
         if resolution not in native.RESOLUTIONS:
             return JSONResponse(
                 status_code=422,

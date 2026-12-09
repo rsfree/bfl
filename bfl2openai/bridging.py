@@ -255,24 +255,53 @@ def ensure_resolution_capacity(aspect_ratio: str, resolution: str) -> str:
     return "2k"
 
 
+#: 档位 -> 长边像素（上游 line 值口径，按升序声明，tier_for_long_edge 依赖）。
+TIER_LONG_EDGES: dict[str, int] = {
+    "768sq": 768, "1k": 1024, "1.5k": 1536, "2k": 2048,
+}
+
+#: 档位别名 -> line 值。上游 studio 的 UI 把 `768sq` 显示成 "768"，客户端
+#: 照着界面把标签塞进 `size`/`resolution`；官方面积写法（1MP/2MP）也走这张表。
+RESOLUTION_ALIASES: dict[str, str] = {
+    "768": "768sq", "768sq": "768sq",
+    "1k": "1k", "1mp": "1k",
+    "1.5k": "1.5k", "1.5mp": "1.5k",
+    "2k": "2k", "2mp": "2k",
+}
+
+
+def normalize_resolution(value: object) -> str | None:
+    """任意档位写法 -> 上游 line 值；不是档位（auto / 4k / 垃圾）返回 None。"""
+    if value is None:
+        return None
+    return RESOLUTION_ALIASES.get(str(value).strip().lower())
+
+
+def long_edge_of_size(size: str | None) -> int | None:
+    """`size` 的长边像素：像素写法取 max(W,H)，档位标签（"2K"）查别名表。
+
+    少了标签这一路，客户端把上游 UI 的 "2K" 塞进 `size` 会静默落默认 1.5k
+    档 —— 拿到 1536² 而不是 2048²，且没有任何报错（2026-12-09 复查发现）。
+    """
+    dims = parse_size_dims(size)
+    if dims:
+        return max(dims)
+    tier = normalize_resolution(size)
+    return TIER_LONG_EDGES[tier] if tier else None
+
+
 def tier_for_long_edge(px: int | None) -> str | None:
-    """像素长边 -> 分辨率档位；只覆盖 1k/1.5k/2k，更大的走升采样复合（返回 None）。
+    """像素长边 -> 分辨率档位；>2048 返回 None（调用方按 422 处理）。
 
     OpenAI 客户端按 `size` 预期输出像素，而上游的输出尺寸由分辨率档位决定：
     不做这个映射，"1024x1024" 会在默认 1.5k 档拿到 1536^2（实测矩阵抓到）。
+    `768` 是真实档位（native `resolution=768sq` 实测真出 768x768），少了它
+    会被上舍入到 1k 拿 1024²，"按 size 给像素"的约定就破了（2026-10-27 实测）。
     显式 `resolution` 永远优先，这个函数只在调用方没给档位时兜底。
     """
     if not px:
         return None
-    if px <= 768:
-        # 上游确有 768 档（native `resolution=768sq` 实测真出 768x768）。
-        # 少了这一档，OpenAI 客户端传 size=768x768 会被上舍入到 1k 拿
-        # 1024²，"按 size 给像素"的约定就破了（2026-10-27 实测）。
-        return "768sq"
-    if px <= 1024:
-        return "1k"
-    if px <= 1536:
-        return "1.5k"
-    if px <= 2048:
-        return "2k"
+    for name, cap in TIER_LONG_EDGES.items():
+        if px <= cap:
+            return name
     return None

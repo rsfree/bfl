@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import io
 import json
 import logging
 from contextlib import asynccontextmanager
@@ -48,7 +49,9 @@ from . import reqlog
 from . import store
 from .bridging import (
     image_to_png,
+    long_edge_of_size,
     mask_to_boxes,
+    normalize_resolution,
     parse_boxes,
     parse_size_dims,
     size_to_aspect_ratio,
@@ -229,6 +232,9 @@ def stamp_model(resp: JSONResponse, route: dict) -> JSONResponse:
         if not route["known"]:
             log.info("unregistered model %r accepted as %s (lenient mode)",
                      route["requested"][:64], route["resolved"])
+    # speed 是实际执行档位。不看这个头，quality 到底有没有生效只能靠耗时猜
+    # （2026-12-09 线上实测的盲区）—— 无条件写，和 model 头分开。
+    resp.headers["X-Bfl-Speed"] = route["speed"] or DEFAULT_SPEED
     return resp
 
 
@@ -488,16 +494,91 @@ def coerce_n(value) -> int:
         return 1
 
 
-def _parse_long_side(size: str | None) -> int | None:
-    """A "WxH" size as its long edge, or None for ratio/junk.
+def _apply_requested_size(media: bytes,
+                          requested: tuple[int, int] | None
+                          ) -> tuple[bytes, tuple[int, int] | None, str]:
+    """把产物像素拉齐到客户端 `size`，并给出「兑现方式」。
 
-    走 bridging.parse_size_dims，和宽高比解析共用一套分隔符（x / × / *），
-    否则 "1536×1024" 会「比例对了但长边丢了」，超 2k 升采样静默不触发。
+    上游只有「档位 + 比例」两个旋钮，`size` 只是意图：
+      - t2i `1920x1080` 落 1.5k，实际出 1536×864；
+      - i2i 保画布，档位只当上限（512/640 的输入原样返回，`size` 完全不放大）。
+    OpenAI 客户端按 `size` 预期像素，所以最后一公里由我们自己补：
+
+      比例一致（±2%）→ LANCZOS 重采样到精确像素，applied="resampled"
+      比例不一致     → **不裁不补**（改构图比丢像素更糟），applied="ratio_only"
+
+    返回 (bytes, 真实宽高, applied)。PIL 不可用或解码失败时原样返回，
+    applied 留 "native"（宁可少做一步，不能把图弄坏）。
     """
-    dims = parse_size_dims(size)
-    if not dims:
-        return None
-    return max(dims)
+    if not requested:
+        return media, None, "native"
+    try:
+        from PIL import Image
+
+        im = Image.open(io.BytesIO(media))
+        im.load()
+        w, h = im.size
+        if (w, h) == tuple(requested):
+            return media, (w, h), "native"
+        target_w, target_h = requested
+        src_ratio, tgt_ratio = w / h, target_w / target_h
+        if abs(src_ratio - tgt_ratio) > 0.02 * max(src_ratio, tgt_ratio):
+            return media, (w, h), "ratio_only"
+        resized = im.convert("RGB") if im.mode not in ("RGB", "RGBA", "L") \
+            else im
+        resized = resized.resize((target_w, target_h), Image.LANCZOS)
+        buf = io.BytesIO()
+        if media[:3] == b"\xff\xd8\xff":
+            resized.convert("RGB").save(buf, "JPEG", quality=95)
+        else:
+            resized.save(buf, "PNG", optimize=True)
+        log.info("requested size honoured by resampling %dx%d -> %dx%d",
+                 w, h, target_w, target_h)
+        return buf.getvalue(), (target_w, target_h), "resampled"
+    except Exception as exc:  # noqa: BLE001 - 重采样只是锦上添花
+        log.warning("requested-size resample skipped (%s)", exc)
+        return media, None, "native"
+
+
+def _parse_long_side(size: str | None) -> int | None:
+    """`size` 的长边像素，None 表示比例写法/垃圾值。
+
+    两种写法都认（bridging.long_edge_of_size）：像素写法 "1536x1024"（分隔符
+    x / × / *，与宽高比解析共用一套，否则 "1536×1024" 会「比例对了但长边丢了」），
+    以及上游 UI 的档位标签 "2K"/"1K"/"1.5K" —— 后者若落到 None，请求会静默
+    降级到默认 1.5k 档。
+    """
+    return long_edge_of_size(size)
+
+
+#: 超过 2k 的写法：保留原有能力边界错误（over_2k_error），不当参数错误。
+_OVER_2K_RESOLUTIONS = frozenset({"4k", "8k", "4mp", "8mp", "12mp", "16mp",
+                                  "qhd", "uhd"})
+
+
+def _gate_resolution(raw: object) -> tuple[str | None, JSONResponse | None]:
+    """OpenAI 门的显式 `resolution`：别名归一化 + 白名单校验。
+
+    归一化把 UI 标签（"768"/"2K"）和官方面积写法（1MP/2MP）收敛到 line 值，
+    否则 "768" 会原样透传给 sidecar/上游 —— 错误要么晚到（上游 5xx），要么
+    静默换档。未知值直接 422，和 response_format 的处理口径一致。
+    返回 (档位, 错误响应)；未给值返回 (None, None)，由调用方按 size 反推。
+    """
+    if raw is None:
+        return None, None
+    token = str(raw).strip().lower()
+    if not token:
+        return None, None
+    if token in _OVER_2K_RESOLUTIONS:
+        return token, None            # 交给 over_2k_error() 统一回 422
+    tier = normalize_resolution(token)
+    if tier is None:
+        return None, openai_error(
+            422,
+            "resolution must be one of 768, 1k, 1.5k, 2k",
+            "invalid_request_error",
+        )
+    return tier, None
 
 
 #: Anonymous generation tops out at the 2k tier (long edge 2048).
@@ -1140,6 +1221,7 @@ async def _run_job_impl(
     reference_images: list[tuple[bytes, str]] | None = None,
     upstream_model: str = UPSTREAM_MODEL,
     speed: str | None = DEFAULT_SPEED,
+    requested_size: tuple[int, int] | None = None,
 ) -> JSONResponse:
     # 墙钟预算从进入生成实现就开始计时（含 n>1 的并发分支）。
     deadline = time.monotonic() + _JOB_BUDGET_S
@@ -1262,6 +1344,16 @@ async def _run_job_impl(
                 log.info("ready imageToken=%s…", image_token[:10])
         media = browser_media if browser_media is not None \
             else await upstream.fetch_media(image_token, UPSTREAM_BASE)
+        # 上游只认档位/比例，size 是意图；这里补最后一公里（见函数注释）。
+        media, real_size, size_applied = _apply_requested_size(
+            media, requested_size)
+        item: dict[str, str] = {}
+        if real_size:
+            # `size` 只能是**产物事实**，绝不拿请求值回填（§0.2 的口径）。
+            item["size"] = f"{real_size[0]}x{real_size[1]}"
+        if requested_size:
+            item["size_requested"] = f"{requested_size[0]}x{requested_size[1]}"
+        item["size_applied"] = size_applied
         if response_format == "url":
             # MPS 已移除，也没有 COS：产物落本地 blob（24h），由
             # /v1/images/results/{token} 代出。上游 media token 分钟级过期，
@@ -1269,8 +1361,10 @@ async def _run_job_impl(
             token = hashlib.sha256(image_token.encode()).hexdigest()[:32]
             await store.put_blob(f"result:{token}", media, ttl_s=86400)
             base = PUBLIC_BASE or str(request.base_url).rstrip("/")
-            return {"url": f"{base}/v1/images/results/{token}"}
-        return {"b64_json": base64.b64encode(media).decode()}
+            item["url"] = f"{base}/v1/images/results/{token}"
+            return item
+        item["b64_json"] = base64.b64encode(media).decode()
+        return item
 
     try:
         if n == 1:
@@ -1311,6 +1405,10 @@ async def _run_job_impl(
             "created": int(time.time()),
             "data": data,
             "usage": {
+                # 真实可观测的计量：出图张数（n>1 时可能少于 n，失败项会丢）。
+                # token 三件套保留 0 只为形状兼容 —— 上游没有 token 概念，
+                # 填假数比填 0 更糟；按张计费的下游请读 generated_images。
+                "generated_images": len(data),
                 "input_tokens": 0,
                 "output_tokens": 0,
                 "total_tokens": 0,
@@ -1332,12 +1430,14 @@ async def run_job(
     reference_images: list[tuple[bytes, str]] | None = None,
     upstream_model: str = UPSTREAM_MODEL,
     speed: str | None = DEFAULT_SPEED,
+    requested_size: tuple[int, int] | None = None,
 ) -> JSONResponse:
     """幂等包装：同参数请求在窗口内只真正生成一次。
 
     指纹只取「影响出图结果」的参数，不含 request —— 同一个 prompt 从不同
     连接打进来（客户端重试）必须命中同一笔。模型与 speed 进指纹，避免
-    同一 prompt 在 fast/quality 之间串单。
+    同一 prompt 在 fast/quality 之间串单；`requested_size` 同理（它决定
+    产物是否重采样，不进指纹会让 1024 与 1920 的请求串单）。
     """
     fp = job_fingerprint(
         image_png=image_png or b"",
@@ -1351,6 +1451,7 @@ async def run_job(
         reference_images=[[b, nm] for b, nm in (reference_images or [])],
         upstream_model=upstream_model,
         speed=speed or "",
+        requested_size="{}x{}".format(*requested_size) if requested_size else "",
     )
     return await _idem_run(
         fp,
@@ -1367,6 +1468,7 @@ async def run_job(
             reference_images=reference_images,
             upstream_model=upstream_model,
             speed=speed,
+            requested_size=requested_size,
         ),
         weight=max(1, min(n, 4)),
     )
@@ -1480,12 +1582,15 @@ async def images_edits(
     # MPS removed. Two spellings arrive here: size "4096x4096" (long edge
     # beyond 2048) or resolution 4k/8k -- both rejected before submission.
     long_side = _parse_long_side(size)
-    # size 的像素写法决定档位（OpenAI 客户端按 size 预期输出像素，实测
-    # "1024x1024" 曾在默认 1.5k 档拿到 1536^2）；比例写法不受影响，
-    # 显式 resolution 永远优先。
+    # size 的像素写法/档位标签决定档位（OpenAI 客户端按 size 预期输出像素，
+    # 实测 "1024x1024" 曾在默认 1.5k 档拿到 1536^2，"2K" 同样会静默落 1.5k）；
+    # 比例写法不受影响，显式 resolution 永远优先（先归一化再校验）。
+    resolution, res_err = _gate_resolution(resolution)
+    if res_err:
+        return res_err
     resolution = resolution or tier_for_long_edge(long_side) or "1.5k"
     oversize = long_side if long_side and long_side > GEN_LONG_EDGE else None
-    if oversize or resolution in ("4k", "8k"):
+    if oversize or resolution in _OVER_2K_RESOLUTIONS:
         # MPS 已移除：超过 2k 无法满足，提交前 422。
         return over_2k_error()
     if reference_images and box_list:
@@ -1509,6 +1614,7 @@ async def images_edits(
         reference_images=reference_images or None,
         upstream_model=route["upstream"],
         speed=route["speed"],
+        requested_size=parse_size_dims(size),
     )
     return stamp_model(resp, route)
 
@@ -1551,7 +1657,11 @@ async def images_generations(
             png = await native._reference_png(ref)
         except Exception as exc:  # noqa: BLE001
             if idx == 0:
-                return openai_error(400, f"invalid image: {exc}")
+                # 原文可能带出口代理/curl 特征（线上实测回给客户端的是
+                # SOCKS5 栈信息），细节只落日志，客户端拿分类文案。
+                log.warning("generations image[0] rejected: %s", exc)
+                return openai_error(
+                    400, f"invalid image: {native.ref_error_message(exc)}")
             log.warning("generations reference #%d dropped: %s", idx + 1, exc)
             continue
         if idx == 0:
@@ -1559,14 +1669,23 @@ async def images_generations(
         else:
             reference_images.append((png, f"ref_{idx + 1}.png"))
     n = coerce_n(payload.get("n"))
-    response_format = payload.get("response_format") or "b64_json"
+    response_format = payload.get("response_format")
+    if response_format is not None and response_format not in ("url", "b64_json"):
+        # 枚举值写错就明确拒绝：静默归一成 b64 会让期待 url 的客户端
+        # 解析失败，而且它拿不到「我把字段拼错了」这条信息。
+        return openai_error(
+            400, 'response_format must be "url" or "b64_json"')
+    response_format = response_format or "b64_json"
+    requested_size = parse_size_dims(payload.get("size"))
     ratio = payload.get("aspect_ratio") or size_to_aspect_ratio(payload.get("size"))
     long_side = _parse_long_side(payload.get("size"))
-    # size 像素写法决定档位（同 edits）；比例写法/未给 size 落默认档。
-    resolution = str(payload.get("resolution") or "") \
-        or tier_for_long_edge(long_side) or "1.5k"
+    # size 像素写法/档位标签决定档位（同 edits）；比例写法/未给 size 落默认档。
+    resolution, res_err = _gate_resolution(payload.get("resolution"))
+    if res_err:
+        return res_err
+    resolution = resolution or tier_for_long_edge(long_side) or "1.5k"
     oversize = long_side if long_side and long_side > GEN_LONG_EDGE else None
-    if oversize or resolution in ("4k", "8k"):
+    if oversize or resolution in _OVER_2K_RESOLUTIONS:
         # MPS 已移除：超过 2k 无法满足，提交前 422。
         return over_2k_error()
     resp = await run_job(
@@ -1582,6 +1701,7 @@ async def images_generations(
         reference_images=reference_images or None,
         upstream_model=route["upstream"],
         speed=route["speed"],
+        requested_size=requested_size,
     )
     return stamp_model(resp, route)
 

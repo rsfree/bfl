@@ -327,6 +327,45 @@ curl -s --noproxy '*' -X POST http://127.0.0.1:8977/v1/images/edits \
 - `GET /v1/models` — 规范名 + 全部历史别名（别名用 `root` 指回规范名）。
 - `GET /healthz` — `{ok, model, aliases, upstream}`。
 
+#### 契约细节（2026-12-09 全形态实测后补齐）
+
+**`size` 三件套回显。** 上游只有「档位 + 比例」两个旋钮，`size` 只是意图：
+t2i 传 `1920x1080` 落在 1.5k 实际出 1536×864；i2i 更是**保画布、只缩不放**
+（512/640 的输入原样返回，`size` 完全不放大）。响应项现在带三个字段：
+
+```json
+"data": [{ "b64_json": "…",
+           "size": "1920x1080",          // 产物真实像素（事实）
+           "size_requested": "1920x1080", // 客户端原话（意图）
+           "size_applied": "resampled" }] // native | resampled | ratio_only
+```
+
+- 比例一致（±2%）→ 服务端 LANCZOS 重采样到精确像素，`resampled`；
+- 比例不一致 → **不裁不补**（改构图比丢像素更糟），`ratio_only`，`size` 是画布事实；
+- 上游原生就命中 → `native`。
+
+**`response_format` 是枚举。** 只收 `url` / `b64_json`（缺省 `b64_json`）；
+其它值（`"png"`、数字、数组）在提交前 **400**，不再静默归一成 b64。
+
+**`n` 容错。** `n` 解析不出来（`"abc"`、数组、对象）→ **静默按 1**，不报 500；
+能解析的值仍由 `max(1, min(n, 4))` 收敛（`n=5` → 4 张）。同步端点不保证
+`data` 长度等于 `n`（并发时有失败项会被丢）。
+
+**`usage` 有真实计量。** `{"generated_images": N, "input_tokens": 0,
+"output_tokens": 0, "total_tokens": 0}` —— 上游没有 token 概念，token 三件套
+只为形状兼容；按张计费请读 `generated_images`。
+
+**`image` 接受上传句柄。** `@image#N:filename`（`POST /v1/uploads` 返回的 `ref`）
+可直接放进 `image`，与 native 端点的 `images` 同一套解析；未知/过期句柄 400
+`unknown or expired image reference`。
+
+**引用图失败已脱敏。** 格式错误照旧给出指引（`must be http(s) URLs, data URIs
+or base64`）；URL 拉取失败（含出口代理栈信息）只回
+`reference image could not be loaded`，细节只进服务端日志。
+
+**响应头。** `X-Bfl-Model-Requested` / `X-Bfl-Model-Resolved` 之外新增
+`X-Bfl-Speed: fast|quality` —— 否则 quality 档有没有生效只能靠耗时猜。
+
 ### 模型路由与别名（2026-12-07）
 
 本服务**只实现 FLUX 3.1**（image-studio 端点）。所有对外模型名都兜底到

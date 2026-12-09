@@ -109,6 +109,19 @@ async def resolve_handles_async(prompt: str, explicit_images: list[str] | None):
     return rewritten, images
 
 
+async def load_handle_bytes(ref: str) -> bytes | None:
+    """`@image#N:name` → 上传的字节；未知/过期返回 None。
+
+    给 `image` / `images` 字段**直接**放句柄用（2026-12-09）：此前句柄
+    只在 prompt 里解析，README 却承诺 `image` 也接 —— 实测会落到
+    base64 分支报 `got scheme '@image#1'`。
+    """
+    entry = await store.get(f"ref:{ref}")
+    if entry is None:
+        return None
+    return await store.get_blob(f"upl:{entry['id']}")
+
+
 def register(app: FastAPI) -> None:
     @app.post("/v1/uploads")
     async def uploads(request: Request, file: list[UploadFile] = File(...)):
