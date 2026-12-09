@@ -34,6 +34,11 @@ from pydantic import BaseModel
 
 BASE = "https://flux-tools.bfl.ai"
 PAGE_URL = f"{BASE}/image-studio"
+#: 提交阶段遇到这些状态码 = 「页面现场坏了」，应当 reload 重新握手后重发。
+#: 401 SESSION_EXPIRED / 410 has moved to BFL Studio / 503 could not connect。
+#: 与 403、429 的区别：那两者是「这个出口 IP 不可用」，要换 context 换 IP；
+#: 这三者是「这一页的会话或域名跑偏了」，回 PAGE_URL 重载即可，不必换 IP。
+STALE_PAGE_STATUS = frozenset({401, 410, 503})
 POLL_INTERVAL_S = float(os.environ.get("BFL2OPENAI_EGRESS_POLL_S", "1.0"))
 #: 轮询上限必须短于调用方超时（bfl2openai 侧 180s）：否则客户先断开，
 #: 我们连"为什么失败"都送不回去（实测一笔 pending 280s 的请求就这么消失的）。
@@ -974,6 +979,24 @@ async def _reload_page(entry: dict) -> None:
         entry["reloading"] = False
 
 
+async def _recover_page(entry: dict) -> bool:
+    """把这一页拉回 PAGE_URL 重新握手，用于「页面态坏了」的现场。
+
+    触发它的三种上游响应都不是请求本身的问题（详见提交循环里的注释）：
+    页面闲置太久会话过期（401）、页面被站点路由带去了别的域名（410）、
+    上游瞬时连不上（503）。重载不换 context、不换 IP，pin 模式同样安全。
+
+    返回 False 表示重载失败（页面已被 retire），调用方应换页而不是继续用。
+    """
+    await _reload_page(entry)
+    if entry.get("want_recycle"):
+        return False
+    try:
+        return str(entry["page"].url).startswith(BASE)
+    except Exception:  # noqa: BLE001 - 页面已崩，交给调用方换页
+        return False
+
+
 def _reserve(entry: dict):
     entry["inflight"] += 1
     _state["total_inflight"] += 1
@@ -1501,6 +1524,29 @@ async def generate(req: GenReq):
                 entry = await acquire_entry(exclude=switched)
                 continue
             status = sub.get("status")
+            if status in STALE_PAGE_STATUS and attempt < 2:
+                # 这三类响应说明「这一页的现场坏了」，不是请求本身有问题：
+                #   401 SESSION_EXPIRED —— 页面闲置太久，匿名会话过期；
+                #       低流量时页面能挂几十小时，按次数触发的 RELOAD_EVERY
+                #       永远等不到，于是第一笔请求必挂。
+                #   410 has moved to BFL Studio —— 页面被站点自身路由带去了
+                #       flux.bfl.ai，SUBMIT_JS 里的相对路径 fetch 于是落到
+                #       新域名，那儿没有 /api/flux3-image/*（实测 body 原文）。
+                #   503 could not connect —— 上游瞬时连不上，换一口口气即可。
+                # 处理方式统一：原地 reload 回 PAGE_URL 重新握手（不换 context
+                # = 不换 IP，pin 模式安全），然后重发。
+                ok = await _recover_page(entry)
+                print(f"[gen] page#{entry['idx']} status={status} "
+                      f"stale-page recovery={'ok' if ok else 'fail'} "
+                      f"(try {attempt + 1})", flush=True)
+                if ok:
+                    continue
+                if want_slot is not None:
+                    break
+                _release(entry)
+                switched.add(id(entry))
+                entry = await acquire_entry(exclude=switched)
+                continue
             if status not in (403, 429):
                 if status == 200:
                     entry["eval_fails"] = 0
