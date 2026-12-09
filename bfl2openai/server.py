@@ -1311,7 +1311,9 @@ async def _run_job_impl(
             main_out, refs_out = payload.fit_body_budget(
                 image_png or b"", [b for b, _ in (reference_images or [])],
                 main_min_side=(payload.I2I_CANVAS_MIN_SIDE
-                               if mode == "i2i" else payload.UPSTREAM_MIN_SIDE))
+                               if mode == "i2i" else payload.UPSTREAM_MIN_SIDE),
+                main_target_side=(payload.I2I_CANVAS_TARGET_SIDE
+                                  if mode == "i2i" else None))
             names = [n for _, n in (reference_images or [])]
             sidecar_upload = (
                 main_out or None,

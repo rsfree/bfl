@@ -37,8 +37,8 @@ from typing import Any
 
 from curl_cffi import CurlMime
 
-from .payload import (I2I_CANVAS_MIN_SIDE, UPSTREAM_MIN_SIDE,
-                      content_type_of, normalize_image)
+from .payload import (I2I_CANVAS_MIN_SIDE, I2I_CANVAS_TARGET_SIDE,
+                      UPSTREAM_MIN_SIDE, content_type_of, normalize_image)
 from curl_cffi.requests import AsyncSession
 
 log = logging.getLogger("bfl2openai.upstream")
@@ -220,7 +220,9 @@ async def submit_generation(
             image_png, _ct = normalize_image(
                 image_png,
                 min_side=(I2I_CANVAS_MIN_SIDE if mode == "i2i"
-                          else UPSTREAM_MIN_SIDE))
+                          else UPSTREAM_MIN_SIDE),
+                target_side=(I2I_CANVAS_TARGET_SIDE if mode == "i2i"
+                             else None))
         if reference_images:
             # 注意：normalize_image / content_type_of 已在模块顶部导入；
             # 这里再 import 同名会把它变成函数局部量，导致上面的单图分支
@@ -231,7 +233,9 @@ async def submit_generation(
                 main_bytes, ref_bytes_list = normalize_image_joint(
                     image_png, [b for b, _ in reference_images],
                     main_min_side=(I2I_CANVAS_MIN_SIDE if mode == "i2i"
-                                   else UPSTREAM_MIN_SIDE))
+                                   else UPSTREAM_MIN_SIDE),
+                    main_target_side=(I2I_CANVAS_TARGET_SIDE if mode == "i2i"
+                                      else None))
                 image_png = main_bytes
             else:
                 # composition 降级（无 canvas，2026-10-26）：joint 会给空主图

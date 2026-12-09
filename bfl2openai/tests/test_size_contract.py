@@ -167,9 +167,19 @@ def test_effective_resolution(mode, ratio, asked, want):
 def test_i2i_canvas_below_512_is_upscaled():
     """400px 画布：submit 能过、生成期必挂 —— 适配层先放大到 512。"""
     out, _ct = payload_mod.normalize_image(
-        _png(400, 400), min_side=payload_mod.I2I_CANVAS_MIN_SIDE)
+        _png(400, 400), min_side=payload_mod.I2I_CANVAS_MIN_SIDE,
+        target_side=payload_mod.I2I_CANVAS_TARGET_SIDE)
     with Image.open(io.BytesIO(out)) as im:
         assert im.size == (512, 512)
+
+
+def test_common_4_3_canvas_is_not_resampled():
+    """640×480（短边 480）不放大也能成功，不能被无谓重采样。"""
+    data = _png(640, 480)
+    out, _ct = payload_mod.normalize_image(
+        data, min_side=payload_mod.I2I_CANVAS_MIN_SIDE,
+        target_side=payload_mod.I2I_CANVAS_TARGET_SIDE)
+    assert out is data
 
 
 def test_t2i_floor_is_still_256():

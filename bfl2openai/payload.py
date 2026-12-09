@@ -39,9 +39,13 @@ UPSTREAM_MIN_SIDE = 256
 
 #: 图生图**画布**的短边地板（2026-12-09 实测，openapi 未记录）。
 #: 与 submit 的 256 地板是两回事：256–511px 的画布能通过 submit，
-#: 但会在**生成阶段** 422（400px 必错、512px 起正常）。放大的代价只是
-#: 一次插值重采样，比让请求失败划算；这条只作用于画布，参考图仍按 256。
-I2I_CANVAS_MIN_SIDE = 512
+#: 但会在**生成阶段** 422。已知边界：400px 必错、640×480（短边 480）
+#: 不放大也正常 ⇒ 触发阈值取 480，处理时一律拉到 TARGET（512，已充分验证），
+#: 这样常见的 640×480 不会被无谓重采样。
+I2I_CANVAS_MIN_SIDE = 480
+#: 画布被判定过小后放大到的短边。取 512 而不是 480：边界值不留余量，
+#: 上游一次微调就会全站挂。
+I2I_CANVAS_TARGET_SIDE = 512
 
 #: 地板放大的长边上限。超过它说明是极端长条（如 20×60000）：此时放大到
 #: 短边 256 会得到 196MP（内存 ≈590MB），改「原分辨率居中补边」，代价只是
@@ -114,12 +118,15 @@ def _fit_within(size: tuple[int, int], long_edge_cap: int) -> tuple[int, int] | 
 
 def normalize_image(data: bytes,
                     budget: int = UPSTREAM_BODY_BUDGET,
-                    min_side: int = UPSTREAM_MIN_SIDE) -> tuple[bytes, str]:
+                    min_side: int = UPSTREAM_MIN_SIDE,
+                    target_side: int | None = None) -> tuple[bytes, str]:
     """返回 (image_bytes, content_type)。降不下来的极端情况原样透传。
 
-    `min_side` 默认是 submit 阶段的 256 地板；图生图的画布要传
-    `I2I_CANVAS_MIN_SIDE`（512），否则请求会通过 submit、到生成阶段才失败。
+    `min_side` 是**触发**阈值（短边低于它才处理）；`target_side` 是处理后
+    的短边，缺省等于 `min_side`。两者分开是为了「判定用小值、落地留余量」：
+    图生图画布用 480 判定、512 落地（见 I2I_CANVAS_MIN_SIDE）。
     """
+    target = target_side or min_side
     size = _size_of(data)
     if (size is not None and len(data) <= budget
             and min(size) >= min_side):
@@ -140,7 +147,7 @@ def normalize_image(data: bytes,
     if len(data) <= budget and min(im.size) >= min_side:
         return data, "image/png"        # 头部与解码一致：仍可零重编码
     popped = _keep_alpha(im)
-    floored = _apply_floor(popped, min_side)
+    floored = _apply_floor(popped, target)
     if floored.size != popped.size:
         log.warning("input image %dx%d below upstream floor (%d); normalized "
                     "to %dx%d", im.width, im.height, min_side, *floored.size)
@@ -175,7 +182,8 @@ def normalize_image(data: bytes,
 
 
 def normalize_image_joint(main: bytes, refs: list[bytes],
-                          main_min_side: int = UPSTREAM_MIN_SIDE
+                          main_min_side: int = UPSTREAM_MIN_SIDE,
+                          main_target_side: int | None = None
                           ) -> tuple[bytes, list[bytes]]:
     """主图 + N 张参考图共享上游 body 预算。
 
@@ -188,7 +196,8 @@ def normalize_image_joint(main: bytes, refs: list[bytes],
     main_budget = int(total * 0.6)
     ref_budget = max(300_000, (total - main_budget) // n)
     out_main, _ = normalize_image(main, budget=main_budget,
-                                  min_side=main_min_side)
+                                  min_side=main_min_side,
+                                  target_side=main_target_side)
     out_refs = [normalize_image(r, budget=ref_budget)[0] for r in refs]
     return out_main, out_refs
 
@@ -201,7 +210,8 @@ def content_type_of(data: bytes) -> str:
 
 
 def fit_body_budget(main: bytes, refs: list[bytes],
-                    main_min_side: int = UPSTREAM_MIN_SIDE
+                    main_min_side: int = UPSTREAM_MIN_SIDE,
+                    main_target_side: int | None = None
                     ) -> tuple[bytes, list[bytes]]:
     """主图 + 参考图压进上游 body 预算（两条提交路径共用同一套规则）。
 
@@ -212,16 +222,19 @@ def fit_body_budget(main: bytes, refs: list[bytes],
     分配与 normalize_image_joint 一致：主图 60%，参考图均分剩余 25% 余量里
     的部分；无主图时整份预算给参考图（composition 降级语义）。
 
-    `main_min_side`：图生图的画布传 `I2I_CANVAS_MIN_SIDE`（512），
+    `main_min_side` / `main_target_side`：图生图的画布传
+    `I2I_CANVAS_MIN_SIDE` / `I2I_CANVAS_TARGET_SIDE`（480 触发、512 落地），
     其余（t2i / composition）保持 256。
     """
     refs = [r for r in refs if r]
     if not refs:
-        return ((normalize_image(main, min_side=main_min_side)[0]
+        return ((normalize_image(main, min_side=main_min_side,
+                                 target_side=main_target_side)[0]
                  if main else b""), [])
     if main:
         main_out, refs_out = normalize_image_joint(
-            main, refs, main_min_side=main_min_side)
+            main, refs, main_min_side=main_min_side,
+            main_target_side=main_target_side)
         return main_out, refs_out
     budget = max(300_000, int(UPSTREAM_BODY_BUDGET * 0.75) // max(1, len(refs)))
     return b"", [normalize_image(r, budget=budget)[0] for r in refs]
