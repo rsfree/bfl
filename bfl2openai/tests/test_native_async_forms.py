@@ -87,8 +87,9 @@ def test_i2i_async(bridge):
     body = _poll(client, doc["id"])
     assert body["status"] == "Ready", body
     assert seen["mode"] == "i2i"
-    # 64px 低于上游 256 短边地板，payload.normalize 会放大到 256。
-    assert Image.open(io.BytesIO(seen["image_png"])).size == (256, 256)
+    # 64px 低于图生图画布的 512 地板（上游生成期硬下限，2026-12-09）：
+    # payload.normalize 会等比放大到 512。
+    assert Image.open(io.BytesIO(seen["image_png"])).size == (512, 512)
     assert seen["refs"] == []
 
 

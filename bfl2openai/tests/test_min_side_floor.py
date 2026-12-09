@@ -145,7 +145,8 @@ def test_generations_data_uri_below_floor_is_floored(sidecar):
     r = client.post("/v1/images/generations", json={
         "prompt": "x", "image": [uri], "response_format": "b64_json"})
     assert r.status_code == 200, r.text
-    assert dims(sidecar["image_png"]) == (341, 256)   # 40×30 等比放大
+    # 图生图的画布走 512 地板（上游生成期硬下限，2026-12-09），40×30 等比放大。
+    assert dims(sidecar["image_png"]) == (683, 512)
 
 
 # ---------------------------------------------------------------- 错误语义

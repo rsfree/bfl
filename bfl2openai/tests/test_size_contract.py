@@ -24,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from bfl2openai import browser_egress_client as bec  # noqa: E402
 from bfl2openai import native, server, uploads  # noqa: E402
+from bfl2openai import payload as payload_mod  # noqa: E402
 from bfl2openai.upstream import UpstreamError  # noqa: E402
 
 
@@ -158,6 +159,35 @@ def test_quality_alias_is_visible_in_header(sidecar):
 ])
 def test_effective_resolution(mode, ratio, asked, want):
     assert server.effective_resolution(mode, ratio, asked) == want
+
+
+# ---------------------------------------------------------- 画布 512 地板
+
+
+def test_i2i_canvas_below_512_is_upscaled():
+    """400px 画布：submit 能过、生成期必挂 —— 适配层先放大到 512。"""
+    out, _ct = payload_mod.normalize_image(
+        _png(400, 400), min_side=payload_mod.I2I_CANVAS_MIN_SIDE)
+    with Image.open(io.BytesIO(out)) as im:
+        assert im.size == (512, 512)
+
+
+def test_t2i_floor_is_still_256():
+    """放大只作用于图生图画布：t2i 的 400px 不该被无谓重采样。"""
+    out, _ct = payload_mod.normalize_image(_png(400, 400))
+    assert out is not None
+    with Image.open(io.BytesIO(out)) as im:
+        assert im.size == (400, 400)
+
+
+def test_small_canvas_is_upscaled_and_disclosed(sidecar):
+    """放大必须回显：客户端要知道产物基于一张重采样过的输入。"""
+    client = TestClient(server.app)
+    r = client.post("/v1/images/generations", json={
+        "prompt": "x", "image": base64.b64encode(_png(400, 400)).decode(),
+        "size": "1024x1024"})
+    assert r.status_code == 200, r.text
+    assert r.json()["data"][0]["input_resized"] == "400x400->512x512"
 
 
 # ---------------------------------------------------------- 载体枚举

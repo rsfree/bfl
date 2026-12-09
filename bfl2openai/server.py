@@ -1236,6 +1236,20 @@ def effective_resolution(mode: str, aspect_ratio: str, resolution: str) -> str:
     return gen
 
 
+def _resize_note(before: bytes | None, after: bytes | None) -> str | None:
+    """画布被放大过的事实（"400x400->512x512"）；没放大返回 None。
+
+    放大是适配层替客户端做的补救（见 I2I_CANVAS_MIN_SIDE），必须让客户端
+    知道产物基于一张被重采样过的输入 —— 否则它会以为模型"自己变糊了"。
+    """
+    if not before or not after or before is after:
+        return None
+    b, a = payload._size_of(before), payload._size_of(after)
+    if b and a and b != a:
+        return f"{b[0]}x{b[1]}->{a[0]}x{a[1]}"
+    return None
+
+
 async def _run_job_impl(
     image_png: bytes | None,
     prompt: str,
@@ -1292,8 +1306,12 @@ async def _run_job_impl(
     def fit_upload() -> tuple[bytes | None, list[tuple[bytes, str]]]:
         nonlocal sidecar_upload
         if sidecar_upload is None:
+            # 图生图的画布走 512 地板（上游生成期硬下限，见
+            # I2I_CANVAS_MIN_SIDE）；t2i / composition 仍是 256。
             main_out, refs_out = payload.fit_body_budget(
-                image_png or b"", [b for b, _ in (reference_images or [])])
+                image_png or b"", [b for b, _ in (reference_images or [])],
+                main_min_side=(payload.I2I_CANVAS_MIN_SIDE
+                               if mode == "i2i" else payload.UPSTREAM_MIN_SIDE))
             names = [n for _, n in (reference_images or [])]
             sidecar_upload = (
                 main_out or None,
@@ -1304,12 +1322,14 @@ async def _run_job_impl(
     async def one() -> dict[str, str]:
         gen_resolution = effective_resolution(mode, aspect_ratio, resolution)
         browser_media: bytes | None = None
+        input_resized: str | None = None
         if _BROWSER_PRIMARY and browser_egress_client.configured():
             # 直连浏览器出口：跳过 curl_cffi（当前恒 403，且代理重试链要
             # 白耗 2-3 分钟）。生成图由 sidecar 直出，后处理复用原有分支。
             import uuid as _uuid
             poll_token = _uuid.uuid4().hex
             fit_main, fit_refs = fit_upload()
+            input_resized = _resize_note(image_png, fit_main)
             log.info("browser-primary token=%s… (resolution=%s main=%dB refs=%d)",
                      poll_token[:10], gen_resolution, len(fit_main or b""),
                      len(fit_refs))
@@ -1351,6 +1371,7 @@ async def _run_job_impl(
                 import uuid as _uuid
                 poll_token = _uuid.uuid4().hex
                 fit_main, fit_refs = fit_upload()
+                input_resized = _resize_note(image_png, fit_main)
                 log.warning("fingerprint 403 from upstream; browser egress "
                             "fallback token=%s… (resolution=%s main=%dB refs=%d)",
                             poll_token[:10], gen_resolution,
@@ -1381,6 +1402,9 @@ async def _run_job_impl(
         if requested_size:
             item["size_requested"] = f"{requested_size[0]}x{requested_size[1]}"
         item["size_applied"] = size_applied
+        if input_resized:
+            # 画布被适配层放大过（上游生成期下限 512），产物基于重采样输入。
+            item["input_resized"] = input_resized
         if response_format == "url":
             # MPS 已移除，也没有 COS：产物落本地 blob（24h），由
             # /v1/images/results/{token} 代出。上游 media token 分钟级过期，

@@ -35,6 +35,12 @@ _canvas = io.BytesIO()
 Image.new("RGB", (256, 256), (0, 0, 255)).save(_canvas, format="PNG")
 CANVAS = _canvas.getvalue()
 
+#: 512 地板之上的一张画布：用于断言"字节未被重编码"的用例。图生图的
+#: 画布 <512 会被适配层放大（2026-12-09），小画布不能用于这类断言。
+_canvas_big = io.BytesIO()
+Image.new("RGB", (640, 640), (0, 0, 255)).save(_canvas_big, format="PNG")
+CANVAS_BIG = _canvas_big.getvalue()
+
 _mask = io.BytesIO()
 _m = Image.new("L", (256, 256), 0)
 _m.paste(255, (64, 64, 192, 192))
@@ -65,6 +71,8 @@ def api(monkeypatch):
         text = str(ref)
         if "black-mask" in text:
             return BLACK_MASK
+        if "canvas-big" in text:
+            return CANVAS_BIG
         if "mask" in text:
             return MASK
         if "canvas" in text:
@@ -257,11 +265,12 @@ def test_mask_with_reference_keeps_canvas_as_main(api, monkeypatch):
 
     monkeypatch.setattr(native, "_BROWSER_GENERATE", red_gen)
     r = client.post("/v1/flux-3.1-image", json={
-        "prompt": "x", "images": ["canvas", "ref"], "mask": "mask"})
+        "prompt": "x", "images": ["canvas-big", "ref"], "mask": "mask"})
     assert r.status_code == 200, r.text
     assert _poll(client, r.json()["id"])["status"] == "Ready"
     assert seen["ref_mode"] == "single"
-    assert seen["image_png"] == CANVAS
+    # 画布在 512 地板之上 ⇒ 原字节直发，零重编码
+    assert seen["image_png"] == CANVAS_BIG
     assert len(seen["refs"]) == 1
 
 

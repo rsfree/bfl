@@ -37,6 +37,12 @@ _LONG_EDGE_LADDER = (2048, 1536, 1024, 768)
 #: 上游 `images` 每一项的短边地板（实测 2026-10-09，openapi 未记录）。
 UPSTREAM_MIN_SIDE = 256
 
+#: 图生图**画布**的短边地板（2026-12-09 实测，openapi 未记录）。
+#: 与 submit 的 256 地板是两回事：256–511px 的画布能通过 submit，
+#: 但会在**生成阶段** 422（400px 必错、512px 起正常）。放大的代价只是
+#: 一次插值重采样，比让请求失败划算；这条只作用于画布，参考图仍按 256。
+I2I_CANVAS_MIN_SIDE = 512
+
 #: 地板放大的长边上限。超过它说明是极端长条（如 20×60000）：此时放大到
 #: 短边 256 会得到 196MP（内存 ≈590MB），改「原分辨率居中补边」，代价只是
 #: 画面两侧多出透明带，内容本身不缩放、不裁剪。
@@ -69,25 +75,25 @@ def _keep_alpha(im):
     return im.convert("RGB")
 
 
-def _apply_floor(im):
-    """短边补到 UPSTREAM_MIN_SIDE：常规图等比放大，极端长条居中补透明边。"""
-    if min(im.size) >= UPSTREAM_MIN_SIDE:
+def _apply_floor(im, min_side: int = UPSTREAM_MIN_SIDE):
+    """短边补到 `min_side`：常规图等比放大，极端长条居中补透明边。"""
+    if min(im.size) >= min_side:
         return im
     from PIL import Image
 
     longest, shortest = max(im.size), min(im.size)
-    scale = UPSTREAM_MIN_SIDE / shortest
+    scale = min_side / shortest
     if longest * scale <= _FLOOR_MAX_LONG_EDGE:
-        return im.resize((max(UPSTREAM_MIN_SIDE, round(im.width * scale)),
-                          max(UPSTREAM_MIN_SIDE, round(im.height * scale))),
+        return im.resize((max(min_side, round(im.width * scale)),
+                          max(min_side, round(im.height * scale))),
                          Image.LANCZOS)
     if longest > _FLOOR_MAX_LONG_EDGE:
         shrink = _FLOOR_MAX_LONG_EDGE / longest
         im = im.resize((max(1, round(im.width * shrink)),
                         max(1, round(im.height * shrink))), Image.LANCZOS)
     canvas = Image.new("RGBA",
-                       (max(im.width, UPSTREAM_MIN_SIDE),
-                        max(im.height, UPSTREAM_MIN_SIDE)), (0, 0, 0, 0))
+                       (max(im.width, min_side), max(im.height, min_side)),
+                       (0, 0, 0, 0))
     canvas.paste(im.convert("RGBA"),
                  ((canvas.width - im.width) // 2,
                   (canvas.height - im.height) // 2))
@@ -107,11 +113,16 @@ def _fit_within(size: tuple[int, int], long_edge_cap: int) -> tuple[int, int] | 
 
 
 def normalize_image(data: bytes,
-                    budget: int = UPSTREAM_BODY_BUDGET) -> tuple[bytes, str]:
-    """返回 (image_bytes, content_type)。降不下来的极端情况原样透传。"""
+                    budget: int = UPSTREAM_BODY_BUDGET,
+                    min_side: int = UPSTREAM_MIN_SIDE) -> tuple[bytes, str]:
+    """返回 (image_bytes, content_type)。降不下来的极端情况原样透传。
+
+    `min_side` 默认是 submit 阶段的 256 地板；图生图的画布要传
+    `I2I_CANVAS_MIN_SIDE`（512），否则请求会通过 submit、到生成阶段才失败。
+    """
     size = _size_of(data)
     if (size is not None and len(data) <= budget
-            and min(size) >= UPSTREAM_MIN_SIDE):
+            and min(size) >= min_side):
         return data, "image/png"
     if size is None:
         # Pillow 不可用 / 坏图：没有尺寸就无法满足地板，只能原样透传
@@ -126,13 +137,13 @@ def normalize_image(data: bytes,
         log.warning("image %.1fMB reported %dx%d but undecodable; "
                     "forwarding as-is", len(data) / 1e6, *size)
         return data, "image/png"
-    if len(data) <= budget and min(im.size) >= UPSTREAM_MIN_SIDE:
+    if len(data) <= budget and min(im.size) >= min_side:
         return data, "image/png"        # 头部与解码一致：仍可零重编码
     popped = _keep_alpha(im)
-    floored = _apply_floor(popped)
+    floored = _apply_floor(popped, min_side)
     if floored.size != popped.size:
-        log.warning("input image %dx%d below upstream floor; normalized to "
-                    "%dx%d", im.width, im.height, *floored.size)
+        log.warning("input image %dx%d below upstream floor (%d); normalized "
+                    "to %dx%d", im.width, im.height, min_side, *floored.size)
     resized = floored
     # 候选：先试地板尺寸本身（小图放大后往往直接合法），再逐级降档；
     # `_fit_within` 只降不升，且会破坏地板时返回 None（该档不可用）。
@@ -163,17 +174,21 @@ def normalize_image(data: bytes,
     return out, "image/jpeg"   # 最后一级也超：交由上游裁决
 
 
-def normalize_image_joint(main: bytes, refs: list[bytes]) -> tuple[bytes, list[bytes]]:
+def normalize_image_joint(main: bytes, refs: list[bytes],
+                          main_min_side: int = UPSTREAM_MIN_SIDE
+                          ) -> tuple[bytes, list[bytes]]:
     """主图 + N 张参考图共享上游 body 预算。
 
     分配：主图 60%，参考图均分剩余；各图独立走降档梯子。
     预算常量整体下调（multipart 开销按 N 张线性增长，留 25% 余量）。
+    `main_min_side` 给图生图的画布用（见 I2I_CANVAS_MIN_SIDE）。
     """
     n = max(1, len(refs))
     total = int(UPSTREAM_BODY_BUDGET * 0.75)          # 3.0MB 实际可用
     main_budget = int(total * 0.6)
     ref_budget = max(300_000, (total - main_budget) // n)
-    out_main, _ = normalize_image(main, budget=main_budget)
+    out_main, _ = normalize_image(main, budget=main_budget,
+                                  min_side=main_min_side)
     out_refs = [normalize_image(r, budget=ref_budget)[0] for r in refs]
     return out_main, out_refs
 
@@ -185,7 +200,9 @@ def content_type_of(data: bytes) -> str:
     return "image/png"
 
 
-def fit_body_budget(main: bytes, refs: list[bytes]) -> tuple[bytes, list[bytes]]:
+def fit_body_budget(main: bytes, refs: list[bytes],
+                    main_min_side: int = UPSTREAM_MIN_SIDE
+                    ) -> tuple[bytes, list[bytes]]:
     """主图 + 参考图压进上游 body 预算（两条提交路径共用同一套规则）。
 
     背景（2026-10-26）：浏览器出口路径当初直接转发原始字节，绕过了这里的
@@ -194,12 +211,17 @@ def fit_body_budget(main: bytes, refs: list[bytes]) -> tuple[bytes, list[bytes]]
 
     分配与 normalize_image_joint 一致：主图 60%，参考图均分剩余 25% 余量里
     的部分；无主图时整份预算给参考图（composition 降级语义）。
+
+    `main_min_side`：图生图的画布传 `I2I_CANVAS_MIN_SIDE`（512），
+    其余（t2i / composition）保持 256。
     """
     refs = [r for r in refs if r]
     if not refs:
-        return (normalize_image(main)[0] if main else b""), []
+        return ((normalize_image(main, min_side=main_min_side)[0]
+                 if main else b""), [])
     if main:
-        main_out, refs_out = normalize_image_joint(main, refs)
+        main_out, refs_out = normalize_image_joint(
+            main, refs, main_min_side=main_min_side)
         return main_out, refs_out
     budget = max(300_000, int(UPSTREAM_BODY_BUDGET * 0.75) // max(1, len(refs)))
     return b"", [normalize_image(r, budget=budget)[0] for r in refs]
