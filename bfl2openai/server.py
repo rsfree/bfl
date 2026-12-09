@@ -450,14 +450,14 @@ def wrap_browser_egress_error(
         return openai_error(451, _SAFE_ERRORS["content_policy_violation"],
                             "content_policy_violation")
     if exc.status == 422:
-        # 上游 body 校验失败（实测唯一成因：`images` 某项短边 <256px，
-        # `Images[N] dimensions must be at least 256x256 pixels`，官方 openapi
-        # 未记录）。这是客户端可修的输入问题：重试无用，502 只会让客户端
-        # 无限重试并把监控算成"网关故障"（2026-12-01 生产实测）。
+        # 上游 body / 档位校验失败。已知两种成因：`images` 某项短边 <256px，
+        # 以及 i2i 在 768 档配小画布（2026-12-09 实测）。都是客户端可修的
+        # 输入问题：重试无用，502 只会让客户端无限重试并算成"网关故障"。
         return openai_error(
             400,
-            "upstream rejected the input images: each image must be at least "
-            "256x256 pixels",
+            "upstream rejected the request parameters; check that every input "
+            "image is at least 256x256 and that the requested size/resolution "
+            "tier fits the input",
             "invalid_request_error")
     if exc.status == 413 or "413" in str(exc) \
             or "Request Entity Too Large" in str(exc):
@@ -1212,6 +1212,20 @@ async def _browser_generate(*, deadline: float | None = None, **kwargs) -> bytes
         "all exit slots exhausted", 429)
 
 
+def effective_resolution(mode: str, aspect_ratio: str, resolution: str) -> str:
+    """上游实际收到的档位（当前只做一处修正：i2i 避开 768sq）。
+
+    2026-12-09 线上实测：`size=768x768`（768sq）+ 图生图，画布 400px 时
+    上游 submit 受理、轮询阶段回 422；画布 640/800 正常。i2i 的输出本来
+    就由画布决定（档位只是上限），768 档没有任何兑现意义 —— 升到 1k
+    只为避开这个上游组合，产物像素不变。
+    """
+    gen = bridging.ensure_resolution_capacity(aspect_ratio, resolution)
+    if mode == "i2i" and gen == "768sq":
+        return "1k"
+    return gen
+
+
 async def _run_job_impl(
     image_png: bytes | None,
     prompt: str,
@@ -1278,8 +1292,7 @@ async def _run_job_impl(
         return sidecar_upload
 
     async def one() -> dict[str, str]:
-        gen_resolution = bridging.ensure_resolution_capacity(
-            aspect_ratio, resolution)
+        gen_resolution = effective_resolution(mode, aspect_ratio, resolution)
         browser_media: bytes | None = None
         if _BROWSER_PRIMARY and browser_egress_client.configured():
             # 直连浏览器出口：跳过 curl_cffi（当前恒 403，且代理重试链要

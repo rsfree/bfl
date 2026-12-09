@@ -1656,8 +1656,14 @@ async def generate(req: GenReq):
                 if s == "error":
                     return JSONResponse(status_code=502,
                                        content={"error": f"upstream: {last}"})
-            elif st["status"] in (422, 451):
+            elif st["status"] == 451:
                 return JSONResponse(status_code=451, content={"error": last})
+            elif st["status"] == 422:
+                # 轮询阶段的 422 = 上游在生成期才暴露的**参数**错误
+                # （2026-12-09 实测：i2i 用 768 档 + 400px 画布）。
+                # 以前和 451 合并上报，客户端以为内容违规去改 prompt，
+                # 但真正该改的是 size/档位 —— 原样上行，由上层给 400。
+                return JSONResponse(status_code=422, content={"error": last})
             elif st["status"] == 429:
                 # 轮询侧同样会吃 CF 边缘频率限制。原实现把 429 当普通抖动，
                 # 以固定 1s 间隔打满整个 165s 窗口 —— 频控下最坏的应对方式：

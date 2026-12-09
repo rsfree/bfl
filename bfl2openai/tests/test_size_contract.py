@@ -144,6 +144,22 @@ def test_quality_alias_is_visible_in_header(sidecar):
     assert r.headers["X-Bfl-Model-Resolved"] == "flux-3.1-image"
 
 
+# ---------------------------------------------------------- 档位修正
+
+
+@pytest.mark.parametrize(("mode", "ratio", "asked", "want"), [
+    # i2i 避开 768sq：上游 i2i + 768 档 + 小画布会 422（2026-12-09 线上实测）
+    ("i2i", "1:1", "768sq", "1k"),
+    ("i2i", "1:1", "1k", "1k"),
+    # t2i 的 768 档是真实可用的（探针每 30 分钟就在用）
+    ("t2i", "1:1", "768sq", "768sq"),
+    # 既有的 1k 表外比例升档不能被带走
+    ("i2i", "16:9", "1k", "2k"),
+])
+def test_effective_resolution(mode, ratio, asked, want):
+    assert server.effective_resolution(mode, ratio, asked) == want
+
+
 # ---------------------------------------------------------- 载体枚举
 
 

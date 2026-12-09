@@ -52,6 +52,10 @@ def _err(status: int, text: str) -> bec.BrowserEgressError:
     # 200 但缺图
     (bec.BrowserEgressError('browser egress no image: {"status":"ok"}', 200),
      502, "api_error"),
+    # 轮询阶段的 422 = 上游参数/档位校验（i2i 768 档配小画布，2026-12-09
+    # 实测）：以前和 451 合并上报，客户端会误以为是内容违规去改 prompt。
+    (_err(422, '{"error":"HTTP 422: i2i at 768sq rejected"}'),
+     400, "invalid_request_error"),
 ])
 def test_status_mapping(exc, code, kind):
     resp = server.wrap_browser_egress_error(exc)
