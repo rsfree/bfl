@@ -474,6 +474,20 @@ def wrap_browser_egress_error(
                         "api_error")
 
 
+def coerce_n(value) -> int:
+    """`n` 容错：解析不出来就**静默按 1**，不把类型错误漏成 500。
+
+    2026-12-09 线上实测 `n:"abc"`（以及 list/dict 这类 JSON 值）会让
+    `int()` 抛 ValueError/TypeError，客户端拿到 `500 internal error`。
+    调用方参数写错不是服务故障，口径定为「静默为 1」（用户 2026-12-09 定）；
+    解析成功的值照旧交给 `max(1, min(n, 4))` 收敛。
+    """
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 1
+
+
 def _parse_long_side(size: str | None) -> int | None:
     """A "WxH" size as its long edge, or None for ratio/junk.
 
@@ -1544,7 +1558,7 @@ async def images_generations(
             image_png = png
         else:
             reference_images.append((png, f"ref_{idx + 1}.png"))
-    n = int(payload.get("n") or 1)
+    n = coerce_n(payload.get("n"))
     response_format = payload.get("response_format") or "b64_json"
     ratio = payload.get("aspect_ratio") or size_to_aspect_ratio(payload.get("size"))
     long_side = _parse_long_side(payload.get("size"))
